@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from dendrux._lifecycle import CancelReason, StoredEventType
 from dendrux.runtime._bounds import MAX_SMALL_PAGE
 from dendrux.runtime._capabilities import scoped_cancel_store
 from dendrux.runtime.state import MANAGED_HEADER_KEY, UNSCOPED, ManagedHeader, StoreCapabilities
@@ -87,7 +88,7 @@ async def test_scoped_cancel_contract(dendrux_kit: Kit, tenant: str | None) -> N
     assert result.recovery is None
     events = await store.get_run_events(root)
     assert [(event.event_type, event.data) for event in events] == [
-        ("run.cancelled", {"reason": "cancel_requested"})
+        (StoredEventType.RUN_CANCELLED.value, {"reason": CancelReason.CANCEL_REQUESTED.value})
     ]
 
 
