@@ -126,9 +126,9 @@ class _SQLiteStatements:
         self.driver = weakref.ref(driver)
         self.raw: sqlite3.Connection = driver._connection
         self.cursors: weakref.WeakSet[sqlite3.Cursor] = weakref.WeakSet()
-        # Per cursor: the task that last submitted work on it, and its cancel count then.
-        self.submitted: weakref.WeakKeyDictionary[
-            sqlite3.Cursor, tuple[weakref.ref[asyncio.Task[Any]], int]
+        # Cursors whose driver call a cancellation interrupted, with the interrupted task.
+        self.interrupted: weakref.WeakKeyDictionary[
+            sqlite3.Cursor, weakref.ref[asyncio.Task[Any]]
         ] = weakref.WeakKeyDictionary()
 
         async def _execute(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -136,7 +136,10 @@ class _SQLiteStatements:
             connection = self.driver()
             if connection is None:
                 raise sqlite3.ProgrammingError("sqlite_connection_unavailable")
-            if self._queued_interrupted_close(connection, function):
+            cursor = getattr(function, "__self__", None)
+            if not isinstance(cursor, sqlite3.Cursor):
+                cursor = None
+            elif self._queued_interrupted_close(connection, cursor, function):
                 return None
 
             def _tracked() -> Any:
@@ -145,50 +148,40 @@ class _SQLiteStatements:
                     self.cursors.add(result)
                 return result
 
-            # Looked up per call, so a later patch of the class method still applies.
-            result = await type(connection)._execute(connection, _tracked)
-            if isinstance(result, sqlite3.Cursor):
-                self._note(result)
-            return result
+            try:
+                # Looked up per call, so a later patch of the class method still applies.
+                return await type(connection)._execute(connection, _tracked)
+            except asyncio.CancelledError:
+                if cursor is not None:
+                    self._mark_interrupted(cursor)
+                raise
 
         driver._execute = _execute
 
-    def _queued_interrupted_close(self, connection: Any, function: Callable[..., Any]) -> bool:
-        """Queue ``function`` unawaited if it closes a cursor this task's cancellation interrupted.
+    def _mark_interrupted(self, cursor: sqlite3.Cursor) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            self.interrupted[cursor] = weakref.ref(task)
 
-        Any other call on a cursor is noted and left to the caller to await as usual.
+    def _queued_interrupted_close(
+        self, connection: Any, cursor: sqlite3.Cursor, function: Callable[..., Any]
+    ) -> bool:
+        """Queue ``function`` unawaited if it closes a cursor whose call this task had cancelled.
+
+        Only a driver call on ``cursor`` that raised ``CancelledError`` marks it, once,
+        so a cancellation elsewhere never changes an ordinary close.
         """
-        cursor = getattr(function, "__self__", None)
-        if not isinstance(cursor, sqlite3.Cursor):
-            return False
         if getattr(function, "__name__", None) != "close":
-            self._note(cursor)
             return False
-        if not (self._interrupted(cursor) and _accepts_work(connection)):
+        marked = self.interrupted.pop(cursor, None)
+        if marked is None or marked() is not asyncio.current_task():
+            return False
+        if not _accepts_work(connection):
             return False
         # The worker is FIFO: this close still runs after the interrupted statement
         # and before the pool's finalize and close.
         connection._tx.put_nowait((None, lambda: _close_interrupted(cursor)))
         return True
-
-    def _note(self, cursor: sqlite3.Cursor) -> None:
-        task = asyncio.current_task()
-        if task is not None:
-            self.submitted[cursor] = (weakref.ref(task), task.cancelling())
-
-    def _interrupted(self, cursor: sqlite3.Cursor) -> bool:
-        """True when the closing task was cancelled since it last submitted work on ``cursor``.
-
-        A count raised before that submission (a cancellation handled without
-        ``uncancel()``) does not count, so an ordinary close still waits.
-        """
-        entry = self.submitted.pop(cursor, None)
-        task = asyncio.current_task()
-        if entry is None or task is None or entry[0]() is not task:
-            return False
-        # cancelling(), not sys.exception(): SQLAlchemy closes the cursor from its
-        # adaptation greenlet, and the greenlet boundary hides the handled exception.
-        return task.cancelling() > entry[1]
 
     def finalize(self) -> None:
         """Close every recorded cursor, then roll back; runs on the worker thread."""

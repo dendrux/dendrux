@@ -77,32 +77,56 @@ def _is_closed(raw: sqlite3.Cursor) -> bool:
     return False
 
 
-async def _interrupted_close(opened: asyncio.Event, cursors: list, open_cursor) -> None:
-    """Open a cursor, wait to be cancelled, then close it as SQLAlchemy does."""
+async def _interrupted_close(opened, go, cursors: list, open_cursor) -> None:
+    """Open a cursor; when a cancel interrupts a driver call on it, close it as SQLAlchemy does."""
     cursors.append(await open_cursor())
     opened.set()
+    await go.wait()
     try:
-        await asyncio.Event().wait()
+        await cursors[0].execute("SELECT 3")  # queued behind the held worker
     except asyncio.CancelledError:
         await cursors[0].close()
         raise
 
 
-async def _cancel_interrupted_close(open_cursor) -> tuple[asyncio.Task, aiosqlite.Cursor]:
-    opened, cursors = asyncio.Event(), []
-    task = asyncio.create_task(_interrupted_close(opened, cursors, open_cursor))
-    await asyncio.wait_for(opened.wait(), timeout=2)
-    return task, cursors[0]
+async def _until_queued(driver) -> None:
+    for _ in range(200):
+        if driver._tx.qsize():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("the driver call was never queued")
+
+
+@asynccontextmanager
+async def _interrupted_on_busy_worker(driver, open_cursor):
+    """Yield (task, cursor, release) with the task's driver call queued on a held worker."""
+    opened, go, cursors = asyncio.Event(), asyncio.Event(), []
+    task = asyncio.create_task(_interrupted_close(opened, go, cursors, open_cursor))
+    try:
+        await asyncio.wait_for(opened.wait(), timeout=2)
+        async with _busy_worker(driver) as release:
+            go.set()
+            await _until_queued(driver)
+            yield task, cursors[0], release
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_cancelled_caller_does_not_wait_for_a_busy_worker(tmp_path) -> None:
-    async with _guarded(tmp_path) as driver:
-        task, cursor = await _cancel_interrupted_close(lambda: _open_cursor(driver))
-        async with _busy_worker(driver) as release:
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(task, timeout=1)
-            assert not release.is_set(), "the cancelled close must return before the worker"
+    async with (
+        _guarded(tmp_path) as driver,
+        _interrupted_on_busy_worker(driver, lambda: _open_cursor(driver)) as (
+            task,
+            cursor,
+            release,
+        ),
+    ):
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1)
+        assert not release.is_set(), "the cancelled close must return before the worker"
+        release.set()
         # FIFO: the queued close ran before this later item.
         assert await driver._execute(_is_closed, cursor._cursor)
 
@@ -112,22 +136,55 @@ async def test_interrupted_close_error_is_logged_as_a_code_without_its_text(
 ) -> None:
     caplog.set_level(logging.DEBUG)
     async with _guarded(tmp_path) as driver:
-        task, _cursor = await _cancel_interrupted_close(lambda: _failing_cursor(driver))
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, timeout=1)
+        async with _interrupted_on_busy_worker(driver, lambda: _failing_cursor(driver)) as (
+            task,
+            _cursor,
+            release,
+        ):
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=1)
+            release.set()
         await driver._execute(lambda: None)  # drain the queued close
     assert "sqlite_interrupted_cursor_close_failed" in caplog.messages
     assert SENTINEL not in caplog.text
 
 
 async def test_cancelled_close_on_a_stopped_connection_still_raises(tmp_path) -> None:
-    async with _guarded(tmp_path) as driver:
-        task, _cursor = await _cancel_interrupted_close(lambda: _open_cursor(driver))
-        await driver.stop()
+    async with (
+        _guarded(tmp_path) as driver,
+        _interrupted_on_busy_worker(driver, lambda: _open_cursor(driver)) as (task, _c, _r),
+    ):
+        driver.stop()  # queued behind the held worker; the driver stops accepting work now
         task.cancel()
         with pytest.raises(ValueError, match="Connection closed"):
             await asyncio.wait_for(task, timeout=1)
+
+
+async def test_unrelated_cancel_after_driver_work_keeps_an_ordinary_close(tmp_path) -> None:
+    ready = asyncio.Event()
+
+    async def fetch_then_unrelated_work(driver) -> None:
+        cursor = await _failing_cursor(driver)
+        await cursor.execute("SELECT 1")
+        await cursor.fetchall()  # the driver work finished
+        ready.set()
+        try:
+            await asyncio.Event().wait()  # unrelated work, cancelled
+        except asyncio.CancelledError:
+            await cursor.close()  # an ordinary close: it waits and keeps its error
+            raise
+
+    async with _guarded(tmp_path) as driver:
+        task = asyncio.create_task(fetch_then_unrelated_work(driver))
+        await asyncio.wait_for(ready.wait(), timeout=2)
+        async with _busy_worker(driver) as release:
+            task.cancel()
+            await asyncio.sleep(0.2)
+            assert not task.done(), "an ordinary close must wait for the worker"
+            release.set()
+            with pytest.raises(sqlite3.OperationalError, match=SENTINEL):
+                await asyncio.wait_for(task, timeout=2)
 
 
 async def test_uncancelled_close_still_waits_for_the_worker(tmp_path) -> None:
@@ -254,7 +311,7 @@ async def test_interrupted_close_runs_before_finalize_and_physical_close(
             holder = asyncio.create_task(cursor._conn._execute(hold))
             await busy.wait()
             stepped.set()
-            await asyncio.Event().wait()
+        # Queued behind the held worker, so the cancel interrupts this driver call.
         return await fetchall(cursor)
 
     monkeypatch.setattr(aiosqlite.Cursor, "fetchall", pause_stepped_read)
