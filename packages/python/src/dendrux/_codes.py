@@ -1173,7 +1173,7 @@ SCOPED_CANCEL_LEGACY = Code(
     "scoped_cancel_legacy",
     logging.WARNING,
     "store",
-    _BASE_FIELDS | frozenset([]),
+    _BASE_FIELDS,
     "The store copied a scoped cancellation declaration without its methods.",
     "Implement scoped cancellation or explicitly disable the capability.",
 )
