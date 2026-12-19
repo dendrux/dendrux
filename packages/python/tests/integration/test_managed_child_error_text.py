@@ -554,3 +554,144 @@ async def test_root_failure_selection_reads_nothing() -> None:
 
     record = SimpleNamespace(id="r", parent_run_id=None)
     assert await _run_start.failures_for(object(), record) is _run_start.ROOT_FAILURES
+
+
+# ---------------------------------------------------------------------------
+# A parent finalized by its child's pre-bind failure (round 4): the projection is the parent's
+# ---------------------------------------------------------------------------
+
+
+def _refuse_bind(monkeypatch: pytest.MonkeyPatch, fanout: bool) -> list[str]:
+    """The bind of ``reviewer`` children (single, or a fan-out batch) raises the sentinel."""
+    from dendrux.runtime import _managed, _managed_fanout
+
+    hits: list[str] = []
+    if fanout:
+        prepare = _managed_fanout._prepare_batch
+
+        async def failing_batch(store: Any, branches: Any) -> Any:
+            if branches[0].child.name == "reviewer":
+                hits.append("bind")
+                raise SecretError(SECRET)
+            return await prepare(store, branches)
+
+        monkeypatch.setattr(_managed_fanout, "_prepare_batch", failing_batch)
+        return hits
+    bind = _managed.bind_child
+
+    async def failing_bind(invocation: Any, *args: Any, **kwargs: Any) -> Any:
+        if invocation.child.name == "reviewer":
+            hits.append("bind")
+            raise SecretError(SECRET)
+        return await bind(invocation, *args, **kwargs)
+
+    monkeypatch.setattr(_managed, "bind_child", failing_bind)
+    return hits
+
+
+def _reviewer_calls(fanout: bool, prefix: str) -> LLMResponse:
+    if not fanout:
+        return rec_call("reviewer", {"task": BRIEF}, f"{prefix}1")
+    return LLMResponse(
+        tool_calls=[
+            ToolCall(name="reviewer", params={"task": BRIEF}, provider_tool_call_id=f"{prefix}1"),
+            ToolCall(name="reviewer", params={"task": BRIEF}, provider_tool_call_id=f"{prefix}2"),
+        ]
+    )
+
+
+async def _drive_events(root: Agent, entry: str) -> tuple[list[Any], Exception | None]:
+    if entry == "run":
+        try:
+            await root.run("go", tenant_id=TENANT)
+        except SecretError as raised:  # the in-process caller keeps the live exception
+            return [], raised
+        return [], None
+    stream = root.stream("go", tenant_id=TENANT)
+    return [event async for event in stream], None
+
+
+@pytest.mark.parametrize("fanout", [False, True], ids=["single", "fanout"])
+@pytest.mark.parametrize("entry", ["run", "stream"])
+async def test_nested_parent_failed_by_child_bind_keeps_its_kind(
+    store: Any,
+    engine: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    entry: str,
+    fanout: bool,
+) -> None:
+    """lead -> mid (bound) -> reviewer whose bind fails: mid is finalized as a child."""
+    mid_llm = RecoveryLLM([_reviewer_calls(fanout, "m")])
+    mid = Agent(
+        name="mid",
+        description="Delegates the review.",
+        prompt="You delegate.",
+        provider=mid_llm,
+        subagents=[reviewer(RecoveryLLM([LLMResponse(text="unused")]))],
+    )
+    root_llm = RecoveryLLM([rec_call("mid", {"task": BRIEF}, "r1"), LLMResponse(text="done")])
+    hits = _refuse_bind(monkeypatch, fanout)
+
+    with caplog.at_level(logging.DEBUG, logger="dendrux"):
+        events, _ = await _drive_events(lead(store, root_llm, mid), entry)
+
+    assert hits == ["bind"]
+    [mid_row] = await rows(engine, AgentRun, AgentRun.agent_name == "mid")
+    assert mid_row.status == "error" and mid_row.error == "SecretError: managed child failed"
+    mid_events = await rows(engine, RunEvent, RunEvent.agent_run_id == mid_row.id)
+    [failed] = [e for e in mid_events if e.event_type == "run.error"]
+    assert failed.data["error"] == mid_row.error
+    dump = await _dump_all_rows(engine)
+    assert [line[:160] for line in dump.splitlines() if SECRET in line] == []
+    assert SECRET not in "\n".join(
+        record_text(r) for r in caplog.records if r.name.startswith("dendrux")
+    )
+    assert SECRET not in repr(events) and SECRET not in _llms_saw(root_llm, mid_llm)
+    if entry == "stream":
+        assert events[-1].error == "SecretError: managed child failed"
+
+
+@pytest.mark.parametrize("fanout", [False, True], ids=["single", "fanout"])
+@pytest.mark.parametrize("entry", ["run", "stream"])
+async def test_root_failed_by_child_bind_keeps_its_text(
+    store: Any, engine: Any, monkeypatch: pytest.MonkeyPatch, entry: str, fanout: bool
+) -> None:
+    """Control: a root failed by its own child's pre-bind failure keeps today's text."""
+    root_llm = RecoveryLLM([_reviewer_calls(fanout, "r"), LLMResponse(text="done")])
+    root = lead(store, root_llm, reviewer(RecoveryLLM([LLMResponse(text="unused")])))
+    hits = _refuse_bind(monkeypatch, fanout)
+
+    events, raised = await _drive_events(root, entry)
+
+    assert hits == ["bind"]
+    [row] = await rows(engine, AgentRun, AgentRun.parent_run_id.is_(None))
+    assert row.status == "error" and row.error == SECRET
+    root_events = await rows(engine, RunEvent, RunEvent.agent_run_id == row.id)
+    [failed] = [e for e in root_events if e.event_type == "run.error"]
+    assert failed.data["error"] == SECRET
+    if entry == "stream":
+        assert events[-1].error == SECRET
+    else:
+        assert raised is not None
+
+
+async def test_fanout_child_error_text_appears_nowhere_when_streamed(
+    store: Any, engine: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A fan-out branch's own ordinary failure, driven by the root's stream."""
+    root_llm = ContextLLM([_reviewer_calls(True, "r"), LLMResponse(text="root done")])
+    child = reviewer(RaisingLLM([]))
+    with caplog.at_level(logging.DEBUG, logger="dendrux"):
+        stream = lead(store, root_llm, child).stream("go", tenant_id=TENANT)
+        events = [event async for event in stream]
+
+    children = await rows(engine, AgentRun, AgentRun.agent_name == "reviewer")
+    assert len(children) == 2 and {c.status for c in children} == {"error"}
+    assert {c.error for c in children} == {"SecretError: managed child failed"}
+    dump = await _dump_all_rows(engine)
+    assert [line[:160] for line in dump.splitlines() if SECRET in line] == []
+    assert SECRET not in repr(events) and SECRET not in repr(stream.result)
+    assert SECRET not in "\n".join(
+        record_text(r) for r in caplog.records if r.name.startswith("dendrux")
+    )

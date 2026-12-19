@@ -186,9 +186,26 @@ ROOT_FAILURES = FailureHandling(_persist_root_failure, _run_errors._safe_error)
 CHILD_FAILURES = FailureHandling(_persist_child_failure, _run_errors._safe_child_error)
 
 
+def failures_of(managed_child: bool) -> FailureHandling:
+    """The one rule: a managed child's failure shows its kind; any other run's, its text.
+
+    Every failure writer gets its handling here, from what the finalized run's *own*
+    binding says (the helpers below), never from another run of the tree.
+    """
+    return CHILD_FAILURES if managed_child else ROOT_FAILURES
+
+
 def entry_failures(invocation: object | None) -> FailureHandling:
-    """The handling a fresh run's entry injects: a managed child's when it has an invocation."""
-    return CHILD_FAILURES if invocation is not None else ROOT_FAILURES
+    """A fresh run's handling: a managed child's when it runs under an invocation."""
+    return failures_of(invocation is not None)
+
+
+def parent_failures(invocation: Any) -> FailureHandling:
+    """The handling of an invocation's parent: a child's unless the parent is the root.
+
+    Read from the invocation in hand (``parent_run_id`` against ``root_run_id``), no read.
+    """
+    return failures_of(invocation.parent_run_id != invocation.root_run_id)
 
 
 def failures_from_header(loop_state: dict[str, Any] | None) -> FailureHandling:
@@ -197,7 +214,18 @@ def failures_from_header(loop_state: dict[str, Any] | None) -> FailureHandling:
     Reads only what the caller already holds, so it adds no store read.
     """
     header = (loop_state or {}).get(_state.MANAGED_HEADER_KEY)
-    return CHILD_FAILURES if isinstance(header, dict) and "invocation" in header else ROOT_FAILURES
+    return failures_of(isinstance(header, dict) and "invocation" in header)
+
+
+def remember_failures(exc: Exception, failures: FailureHandling) -> None:
+    """Record on ``exc`` the handling its run was finalized under, for a later display of it."""
+    exc.__dict__["_dendrux_failures"] = failures  # like _attach_run_error_meta: no __setattr__
+
+
+def failures_applied(exc: Exception) -> FailureHandling:
+    """The handling ``exc``'s run was finalized under; a root's when none was recorded."""
+    applied = exc.__dict__.get("_dendrux_failures")
+    return applied if isinstance(applied, FailureHandling) else ROOT_FAILURES
 
 
 async def failures_for(store: StateStore, record: RunRecord | None) -> FailureHandling:
@@ -214,8 +242,8 @@ async def failures_for(store: StateStore, record: RunRecord | None) -> FailureHa
         _codes.log_code(
             logger, _codes.MANAGED_STATE_INVALID, run_id=record.id, managed_reason="header_invalid"
         )
-        return CHILD_FAILURES
-    return CHILD_FAILURES if child else ROOT_FAILURES
+        return failures_of(managed_child=True)
+    return failures_of(child)
 
 
 async def _stream_run_failure(

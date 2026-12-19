@@ -540,10 +540,16 @@ async def _cancel_parent(invocation: ManagedInvocation) -> RunResult:
 
 
 async def _fail_parent(invocation: ManagedInvocation, exc: Exception) -> None:
-    """A refused bind fails the still-owned parent like any run failure."""
-    from dendrux.runtime.runner import _persist_run_failure
+    """A refused bind fails the still-owned parent like any run failure.
 
-    await _persist_run_failure(_parent_store(invocation), invocation.parent_run_id, exc)
+    Under the parent's own handling: a child's when the parent is itself bound. The
+    handling is recorded on ``exc`` so a stream that reports it shows the same text.
+    """
+    from dendrux.runtime import _run_start
+
+    failures = _run_start.parent_failures(invocation)
+    _run_start.remember_failures(exc, failures)
+    await failures.persist(_parent_store(invocation), invocation.parent_run_id, exc)
 
 
 # ---------------------------------------------------------------------------
@@ -963,7 +969,7 @@ def routed_stream(
             expected_pause_id=expected_pause_id,
             _tenant_explicit=tenant_explicit,
             _on_definition_refusal=admitted.refusal_event if waiting else None,
-            _failures=_run_start.CHILD_FAILURES if waiting else _run_start.ROOT_FAILURES,
+            _failures=_run_start.failures_of(bool(waiting)),
         )
         if not waiting:
             state.waiting = []

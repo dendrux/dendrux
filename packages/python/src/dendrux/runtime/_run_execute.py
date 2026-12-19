@@ -598,7 +598,7 @@ async def _run_preclaimed(frame: _PreclaimedChild, notifier: LoopNotifier | None
         claimed_store(branch.store, branch.child_run_id, claim),
         branch.child._task_manager,
         owned=True,
-        failures=_run_start.CHILD_FAILURES,
+        failures=_run_start.entry_failures(branch),
     )
     if lifecycle.manager is not None:
         lifecycle.manager.register_current(branch.child_run_id)

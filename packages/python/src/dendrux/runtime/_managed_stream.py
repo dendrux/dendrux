@@ -207,10 +207,13 @@ async def _paused_view(
 
 
 async def _stream_failure(state: _StreamState, exc: Exception, run_id: str) -> Any:
-    """A failure while driving ends the workflow stream with a root-facing RUN_ERROR."""
-    from dendrux.runtime.runner import _safe_error
+    """A failure while driving ends the workflow stream with a root-facing RUN_ERROR.
 
-    error = _safe_error(exc)
+    Its text is the one the failed run was finalized with (a bound parent's kind).
+    """
+    from dendrux.runtime import _run_start
+
+    error = _run_start.failures_applied(exc).error_text(exc)
     if state.root_run_id is None or state.store is None:
         result = RunResult(run_id=run_id, status=RunStatus.ERROR, error=error)
     else:
@@ -415,7 +418,7 @@ async def open_fanout_leaf(
         extra_notifier=notifier,
         expected_pause_id=expected_pause_id,
         _tenant_explicit=tenant_explicit,
-        _failures=_run_start.CHILD_FAILURES,  # a leaf under a fan-out is always a subagent
+        _failures=_run_start.failures_of(True),  # a leaf under a fan-out is a subagent
     )
     waiting: list[_Waiting | WaitNode] = [
         wait if wait.version == 4 else _managed_route._waiting_of(wait)
