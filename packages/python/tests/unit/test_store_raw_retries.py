@@ -6,7 +6,8 @@ import traceback
 from unittest.mock import AsyncMock
 
 import pytest
-from sqlalchemy.exc import DBAPIError, OperationalError
+from sqlalchemy.exc import DBAPIError, DisconnectionError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from dendrux.errors import PersistenceError
@@ -223,3 +224,28 @@ async def test_sqlstate_decides_retry_whatever_the_wrapper(monkeypatch, caplog, 
 def test_operational_error_without_a_sqlstate_stays_transient(wrapper):
     error = wrapper("SELECT 1", None, Exception())
     assert durability.is_transient_db_error(error) is (wrapper is OperationalError)
+
+
+def _raised_from(wrapper, cause):
+    try:
+        try:
+            raise cause
+        except Exception as error:
+            raise wrapper() from error
+    except Exception as wrapped:
+        return wrapped
+
+
+@pytest.mark.parametrize("wrapper", [PoolTimeoutError, DisconnectionError])
+@pytest.mark.parametrize("code", ["57P04", "57P05", "40003", "28P01"])
+def test_only_operational_error_can_make_a_sqlstate_temporary(code, wrapper):
+    import asyncpg
+
+    raw = asyncpg.PostgresError.new({"C": code, "M": "PRIVATE_SQLSTATE_SENTINEL"})
+    assert durability.is_transient_db_error(_raised_from(wrapper, raw)) is False
+
+
+@pytest.mark.parametrize("wrapper", [PoolTimeoutError, DisconnectionError])
+def test_timeout_and_disconnection_without_a_sqlstate_stay_transient(wrapper):
+    assert durability.is_transient_db_error(_raised_from(wrapper, ConnectionError())) is True
+    assert durability.is_transient_db_error(wrapper()) is True
