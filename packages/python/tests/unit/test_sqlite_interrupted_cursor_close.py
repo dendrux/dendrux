@@ -1,0 +1,299 @@
+"""A cancelled caller never waits on a busy aiosqlite worker to close its interrupted cursor."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import gc
+import logging
+import sqlite3
+import threading
+import warnings
+from contextlib import asynccontextmanager
+
+import aiosqlite
+import pytest
+from sqlalchemy.exc import SAWarning
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from dendrux.db._pool_guard import _SQLiteStatements
+from dendrux.db.models import Base
+from dendrux.runtime.stores._factory import store_for_engine
+
+SENTINEL = "SENTINEL-cursor-close-7f3a"
+
+
+class _FailingClose(sqlite3.Cursor):
+    def close(self) -> None:
+        raise sqlite3.OperationalError(SENTINEL)
+
+
+@asynccontextmanager
+async def _guarded(tmp_path):
+    """A file aiosqlite connection wrapped as the close guard wraps pool connections."""
+    driver = await aiosqlite.connect(tmp_path / "cursor-close.db")
+    _SQLiteStatements(driver)
+    try:
+        yield driver
+    finally:
+        if driver._running:
+            await driver.close()
+
+
+@asynccontextmanager
+async def _busy_worker(driver):
+    """Hold the connection's worker thread until the block exits."""
+    loop = asyncio.get_running_loop()
+    busy, release = asyncio.Event(), threading.Event()
+
+    def hold() -> None:
+        loop.call_soon_threadsafe(busy.set)
+        release.wait(timeout=5)
+
+    holder = asyncio.create_task(type(driver)._execute(driver, hold))
+    await asyncio.wait_for(busy.wait(), timeout=2)
+    try:
+        yield release
+    finally:
+        release.set()
+        await asyncio.wait_for(holder, timeout=2)
+
+
+async def _open_cursor(driver) -> aiosqlite.Cursor:
+    cursor = await driver.execute("SELECT 1 UNION ALL SELECT 2")
+    await cursor.fetchone()  # the statement is stepped and not finalized
+    return cursor
+
+
+async def _failing_cursor(driver) -> aiosqlite.Cursor:
+    return aiosqlite.Cursor(driver, await driver._execute(driver._conn.cursor, _FailingClose))
+
+
+def _is_closed(raw: sqlite3.Cursor) -> bool:
+    try:
+        raw.execute("SELECT 1")
+    except sqlite3.ProgrammingError:
+        return True
+    return False
+
+
+async def _interrupted_close(opened: asyncio.Event, cursors: list, open_cursor) -> None:
+    """Open a cursor, wait to be cancelled, then close it as SQLAlchemy does."""
+    cursors.append(await open_cursor())
+    opened.set()
+    try:
+        await asyncio.Event().wait()
+    except asyncio.CancelledError:
+        await cursors[0].close()
+        raise
+
+
+async def _cancel_interrupted_close(open_cursor) -> tuple[asyncio.Task, aiosqlite.Cursor]:
+    opened, cursors = asyncio.Event(), []
+    task = asyncio.create_task(_interrupted_close(opened, cursors, open_cursor))
+    await asyncio.wait_for(opened.wait(), timeout=2)
+    return task, cursors[0]
+
+
+async def test_cancelled_caller_does_not_wait_for_a_busy_worker(tmp_path) -> None:
+    async with _guarded(tmp_path) as driver:
+        task, cursor = await _cancel_interrupted_close(lambda: _open_cursor(driver))
+        async with _busy_worker(driver) as release:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=1)
+            assert not release.is_set(), "the cancelled close must return before the worker"
+        # FIFO: the queued close ran before this later item.
+        assert await driver._execute(_is_closed, cursor._cursor)
+
+
+async def test_interrupted_close_error_is_logged_as_a_code_without_its_text(
+    tmp_path, caplog
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    async with _guarded(tmp_path) as driver:
+        task, _cursor = await _cancel_interrupted_close(lambda: _failing_cursor(driver))
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1)
+        await driver._execute(lambda: None)  # drain the queued close
+    assert "sqlite_interrupted_cursor_close_failed" in caplog.messages
+    assert SENTINEL not in caplog.text
+
+
+async def test_cancelled_close_on_a_stopped_connection_still_raises(tmp_path) -> None:
+    async with _guarded(tmp_path) as driver:
+        task, _cursor = await _cancel_interrupted_close(lambda: _open_cursor(driver))
+        await driver.stop()
+        task.cancel()
+        with pytest.raises(ValueError, match="Connection closed"):
+            await asyncio.wait_for(task, timeout=1)
+
+
+async def test_uncancelled_close_still_waits_for_the_worker(tmp_path) -> None:
+    async with _guarded(tmp_path) as driver:
+        cursor = await _open_cursor(driver)
+        async with _busy_worker(driver) as release:
+            closing = asyncio.create_task(cursor.close())
+            await asyncio.sleep(0.2)
+            assert not closing.done()
+            release.set()
+            await asyncio.wait_for(closing, timeout=2)
+        assert await driver._execute(_is_closed, cursor._cursor)
+
+
+async def test_uncancelled_close_still_raises_driver_errors(tmp_path) -> None:
+    async with _guarded(tmp_path) as driver:
+        with pytest.raises(sqlite3.OperationalError, match=SENTINEL):
+            await (await _failing_cursor(driver)).close()
+
+
+async def _after_a_swallowed_cancel(body) -> object:
+    # Handled without uncancel(): cancelling() stays 1.
+    with contextlib.suppress(asyncio.CancelledError):
+        await asyncio.Event().wait()
+    assert asyncio.current_task().cancelling() == 1
+    return await body()
+
+
+async def _run_after_a_swallowed_cancel(body) -> object:
+    task = asyncio.create_task(_after_a_swallowed_cancel(body))
+    await asyncio.sleep(0)
+    task.cancel()
+    return await asyncio.wait_for(task, timeout=3)
+
+
+async def test_stale_cancelling_count_does_not_skip_an_ordinary_close(tmp_path) -> None:
+    async with _guarded(tmp_path) as driver:
+
+        async def close_on_busy_worker() -> bool:
+            cursor = await _open_cursor(driver)
+            async with _busy_worker(driver) as release:
+                closing = asyncio.create_task(cursor.close())
+                await asyncio.sleep(0.2)
+                waited = not closing.done()
+                release.set()
+                await closing
+            with pytest.raises(sqlite3.OperationalError, match=SENTINEL):
+                await (await _failing_cursor(driver)).close()
+            return waited
+
+        assert await _run_after_a_swallowed_cancel(close_on_busy_worker)
+
+
+async def test_stale_cancelling_count_keeps_later_writes_working(tmp_path) -> None:
+    async with _guarded(tmp_path) as driver:
+
+        async def close_then_write() -> bool:
+            cursor = await _open_cursor(driver)
+            await cursor.close()
+            closed = await driver._execute(_is_closed, cursor._cursor)
+            await driver.execute("CREATE TABLE t (x INTEGER)")
+            await driver.execute("INSERT INTO t VALUES (1)")
+            await driver.commit()
+            return closed
+
+        assert await _run_after_a_swallowed_cancel(close_then_write)
+        rows = await driver.execute_fetchall("SELECT x FROM t")
+        assert [tuple(row) for row in rows] == [(1,)]
+
+
+_ORDER: list[tuple[str, int]] = []
+_ARMED = threading.Event()
+
+
+class _RecordingCursor(sqlite3.Cursor):
+    def close(self) -> None:
+        if _ARMED.is_set():
+            _ORDER.append(("cursor_close", id(self)))
+        super().close()
+
+
+class _RecordingConnection(sqlite3.Connection):
+    def cursor(self, factory=_RecordingCursor):  # noqa: ANN001, ANN201
+        return super().cursor(factory)
+
+    def rollback(self) -> None:
+        if _ARMED.is_set():
+            _ORDER.append(("rollback", 0))
+        super().rollback()
+
+    def close(self) -> None:
+        if _ARMED.is_set():
+            _ORDER.append(("close", 0))
+        super().close()
+
+
+async def test_interrupted_close_runs_before_finalize_and_physical_close(
+    tmp_path, monkeypatch
+) -> None:
+    _ORDER.clear()
+    _ARMED.clear()
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'order.db'}",
+        connect_args={"factory": _RecordingConnection},
+    )
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    store = store_for_engine(engine)
+    await store.create_run("parent", "agent")
+    stepped, busy, release = asyncio.Event(), asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    fetchall = aiosqlite.Cursor.fetchall
+    paused: list[int] = []
+    holder = None
+
+    def hold() -> None:
+        loop.call_soon_threadsafe(busy.set)
+        release.wait(timeout=5)
+
+    async def pause_stepped_read(cursor):
+        nonlocal holder
+        if cursor.connection.in_transaction and holder is None:
+            paused.append(id(cursor._cursor))
+            holder = asyncio.create_task(cursor._conn._execute(hold))
+            await busy.wait()
+            stepped.set()
+            await asyncio.Event().wait()
+        return await fetchall(cursor)
+
+    monkeypatch.setattr(aiosqlite.Cursor, "fetchall", pause_stepped_read)
+    writer = asyncio.create_task(
+        store.finalize_with_event(
+            "parent",
+            status="cancelled",
+            allowed_current_statuses=["running"],
+            event_type="run_cancelled",
+        )
+    )
+    try:
+        await asyncio.wait_for(stepped.wait(), timeout=2)
+        _ARMED.set()
+        writer.cancel()
+        await asyncio.sleep(0.1)
+        writer.cancel()
+        await asyncio.sleep(0.1)
+        release.set()  # timing is pinned elsewhere; this test checks only the order
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(writer, timeout=3)
+        await asyncio.wait_for(holder, timeout=2)
+        for _ in range(100):  # the worker finishes its queue after the holder
+            if ("close", 0) in _ORDER:
+                break
+            await asyncio.sleep(0.02)
+        kinds = [kind for kind, _ in _ORDER]
+        assert _ORDER[0] == ("cursor_close", paused[0]), _ORDER
+        assert kinds.index("rollback") < kinds.index("close"), _ORDER
+    finally:
+        release.set()
+        _ARMED.clear()
+        writer.cancel()
+        await asyncio.gather(writer, return_exceptions=True)
+        if holder is not None:
+            await asyncio.gather(holder, return_exceptions=True)
+        await engine.dispose()
+        # The cancelled terminate leaves SQLAlchemy's record to the garbage collector.
+        writer = None
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "The garbage collector", SAWarning)
+            gc.collect()
