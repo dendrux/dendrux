@@ -695,3 +695,127 @@ async def test_fanout_child_error_text_appears_nowhere_when_streamed(
     assert SECRET not in "\n".join(
         record_text(r) for r in caplog.records if r.name.startswith("dendrux")
     )
+
+
+# ---------------------------------------------------------------------------
+# A store without release_run_claim (round 5): the claim-failure fallback finalizes
+# ---------------------------------------------------------------------------
+
+
+class NoReleaseStore:
+    """A conforming custom store that cannot release a claim (``release_run_claim`` absent)."""
+
+    def __init__(self, store: Any) -> None:
+        for name in dir(store):
+            if not name.startswith("_") and name != "release_run_claim":
+                setattr(self, name, getattr(store, name))
+
+
+def _fail_governance_report(monkeypatch: pytest.MonkeyPatch, agent_name: str) -> list[str]:
+    """The governance report right after the continuation's claim raises the sentinel once."""
+    from dendrux.runtime import submit
+
+    original = submit.report_governance_change
+    hits: list[str] = []
+
+    async def failing(agent: Any, *args: Any, **kwargs: Any) -> Any:
+        if agent.name == agent_name and not hits:
+            hits.append("report")
+            raise SecretError(SECRET)
+        return await original(agent, *args, **kwargs)
+
+    monkeypatch.setattr(submit, "report_governance_change", failing)
+    return hits
+
+
+async def _continue(root: Agent, paused: Any, entry: str) -> list[Any]:
+    if entry == "submit_approval":
+        with pytest.raises(SecretError):  # the in-process caller keeps the live exception
+            await root.submit_approval(
+                paused.run_id, approved=True, expected_pause_id=paused.pause_id, tenant_id=TENANT
+            )
+        return []
+    stream = root.resume_stream(paused.run_id, expected_pause_id=paused.pause_id, tenant_id=TENANT)
+    return [event async for event in stream]
+
+
+@pytest.mark.parametrize("entry", ["submit_approval", "resume_stream"])
+async def test_claim_failure_fallback_finalizes_a_child_with_its_kind(
+    store: Any,
+    engine: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    entry: str,
+) -> None:
+    custom = NoReleaseStore(store)
+    leaf_llm = RecoveryLLM([rec_call("publish", {"text": "d"}, "c1"), LLMResponse(text="ok")])
+    child = reviewer(leaf_llm, tools=[publish], require_approval=["publish"])
+    root_llm = RecoveryLLM([rec_call("reviewer", {"task": BRIEF}, "r1")])
+    root = lead(custom, root_llm, child)
+    paused = await root.run("go", tenant_id=TENANT)
+    assert paused.status == RunStatus.WAITING_APPROVAL
+    hits = _fail_governance_report(monkeypatch, "reviewer")
+
+    with caplog.at_level(logging.DEBUG, logger="dendrux"):
+        events = await _continue(root, paused, entry)
+
+    assert hits == ["report"]
+    [leaf] = await rows(engine, AgentRun, AgentRun.agent_name == "reviewer")
+    assert leaf.status == "error" and leaf.error == "SecretError: managed child failed"
+    leaf_events = await rows(engine, RunEvent, RunEvent.agent_run_id == leaf.id)
+    [failed] = [e for e in leaf_events if e.event_type == "run.error"]
+    assert failed.data["error"] == leaf.error
+    dump = await _dump_all_rows(engine)
+    assert [line[:160] for line in dump.splitlines() if SECRET in line] == []
+    assert SECRET not in "\n".join(
+        record_text(r) for r in caplog.records if r.name.startswith("dendrux")
+    )
+    assert SECRET not in repr(events) and SECRET not in _llms_saw(root_llm, leaf_llm)
+
+
+@pytest.mark.parametrize("entry", ["submit_approval", "resume_stream"])
+async def test_claim_failure_fallback_keeps_a_roots_text(
+    store: Any, engine: Any, monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    """Control: a root on the same store keeps today's ordinary text."""
+    agent = Agent(
+        name="solo",
+        prompt="p",
+        provider=RecoveryLLM([rec_call("publish", {"text": "d"}, "c1")]),
+        tools=[publish],
+        require_approval=["publish"],
+        state_store=NoReleaseStore(store),
+    )
+    paused = await agent.run("go", tenant_id=TENANT)
+    hits = _fail_governance_report(monkeypatch, "solo")
+
+    events = await _continue(agent, paused, entry)
+
+    assert hits == ["report"]
+    [row] = await rows(engine, AgentRun, AgentRun.id == paused.run_id)
+    assert row.status == "error" and row.error == SECRET
+    root_events = await rows(engine, RunEvent, RunEvent.agent_run_id == row.id)
+    [failed] = [e for e in root_events if e.event_type == "run.error"]
+    assert failed.data["error"] == SECRET
+    if entry == "resume_stream":
+        assert events[-1].error == SECRET
+
+
+async def test_claimed_failures_reads_nothing_with_a_checkpoint_and_fails_closed() -> None:
+    from types import SimpleNamespace
+
+    from dendrux.runtime import _run_start
+    from dendrux.runtime.state import MANAGED_HEADER_KEY, ClaimResult
+
+    run_id = "01JC0000000000000000000000"
+    child = ClaimResult(1, 2, {MANAGED_HEADER_KEY: {"invocation": {}}}, None)
+    root = ClaimResult(1, 2, {"v": 1}, None)
+    # A claim carrying its checkpoint decides from the header; the store is never touched.
+    assert await _run_start.claimed_failures(object(), run_id, child) is _run_start.CHILD_FAILURES
+    assert await _run_start.claimed_failures(object(), run_id, root) is _run_start.ROOT_FAILURES
+
+    async def unreadable(run_id: str) -> Any:
+        raise RuntimeError("down")
+
+    store = SimpleNamespace(get_run=unreadable)
+    assert await _run_start.claimed_failures(store, run_id, 1) is _run_start.CHILD_FAILURES

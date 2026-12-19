@@ -217,6 +217,25 @@ def failures_from_header(loop_state: dict[str, Any] | None) -> FailureHandling:
     return failures_of(isinstance(header, dict) and "invocation" in header)
 
 
+async def claimed_failures(store: StateStore, run_id: str, claim: object) -> FailureHandling:
+    """The handling of a claimed run finalized without its record in hand (failure paths).
+
+    A ``ClaimResult`` carries the checkpoint, so its header decides (no read). A bare
+    epoch does not: the run is read once, and its header only when it has a parent link.
+    An unreadable run fails closed to a child's.
+    """
+    if isinstance(claim, ClaimResult) and claim.loop_state is not None:
+        return failures_from_header(claim.loop_state)
+    try:
+        record = await store.get_run(run_id)
+    except Exception:  # noqa: BLE001, RUF100 - isolation point: an unreadable run fails closed.
+        _codes.log_code(
+            logger, _codes.MANAGED_STATE_INVALID, run_id=run_id, managed_reason="header_invalid"
+        )
+        return failures_of(managed_child=True)
+    return await failures_for(store, record)
+
+
 def remember_failures(exc: Exception, failures: FailureHandling) -> None:
     """Record on ``exc`` the handling its run was finalized under, for a later display of it."""
     exc.__dict__["_dendrux_failures"] = failures  # like _attach_run_error_meta: no __setattr__

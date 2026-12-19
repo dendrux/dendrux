@@ -743,9 +743,11 @@ async def _release_claim_result(
     if _release_supported(view) or status == RunStatus.RUNNING.value:
         return await release_claim(view, run_id, status, failure=failure)
     if isinstance(failure, Exception):
-        from dendrux.runtime.runner import _persist_run_failure
+        # Cycle: loading _run_start loads this module first (through its runtime imports).
+        from dendrux.runtime import _run_start
 
-        await _persist_run_failure(view, run_id, failure)
+        failures = await _run_start.claimed_failures(view, run_id, result)
+        await failures.persist(view, run_id, failure)
     return False
 
 
