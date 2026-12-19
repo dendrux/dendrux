@@ -38,7 +38,6 @@ from dendrux.runtime import (
     _managed,
     _run_contracts,
     _run_entry,
-    _run_errors,
     _run_events,
     _run_execute,
     _run_images,
@@ -661,25 +660,11 @@ def run_stream(
             _managed.raise_unbound(invocation, _shared.get("claimed"))
             # Persist error, yield RUN_ERROR, return cleanly. No re-raise.
             # Covers both setup failures and loop execution errors.
-            failures = (
-                _run_start.CHILD_FAILURES if invocation is not None else _run_start.ROOT_FAILURES
-            )
+            failures = _run_start.entry_failures(invocation)
             await _run_start._stream_run_failure(
                 store, _shared, startup.recorder, extra_notifier, run_id, exc, failures
             )
-            error = failures.error_text(exc)
-            yield RunEvent(
-                type=RunEventType.RUN_ERROR,
-                run_result=RunResult(
-                    run_id=run_id,
-                    status=RunStatus.ERROR,
-                    error=error,
-                    error_info=_run_errors._provider_error_info(exc),
-                    meta=_run_outcome._stream_error_meta(mcp_meta, exc),
-                ),
-                run_id=run_id,
-                error=error,
-            )
+            yield failures.error_event(run_id, exc, _run_outcome._stream_error_meta(mcp_meta, exc))
         finally:
             _run_images._release_memory_edges(image_runtime, store, run_id)
             if not _shared.get("existing_run"):

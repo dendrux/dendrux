@@ -290,9 +290,10 @@ async def _handle_resume_failure(
     ctx: _run_contracts._ResumeContext | None,
     exc: Exception,
     progress: _run_contracts._ResumeProgress,
-    meta: dict[str, Any],
+    mcp_meta: dict[str, Any],
     record: RunRecord | None = None,
 ) -> None:
+    meta = _resume_warning_meta(ctx, mcp_meta)
     if progress._can_release(ctx, exc) and _resume_release_supported(store, status):
         await _try_resume_release(store, run_id, status, ctx, exc)
         return

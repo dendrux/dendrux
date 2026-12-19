@@ -415,14 +415,7 @@ async def _resume_core(
             return await _stopped_resume_result(stop, state_store, run_id, ctx)
         except Exception as exc:
             await _run_resume_loop._handle_resume_failure(
-                state_store,
-                run_id,
-                expected_status,
-                ctx,
-                exc,
-                progress,
-                _run_resume_loop._resume_warning_meta(ctx, mcp_meta),
-                run_record,
+                state_store, run_id, expected_status, ctx, exc, progress, mcp_meta, run_record
             )
             raise
         finally:

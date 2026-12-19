@@ -111,16 +111,21 @@ def _structural(event: Any, run_id: str | None) -> Any:
 def _continuation_stream(
     parent: Agent, parent_run_id: str, store: Any, claim: Any, notifier: Any
 ) -> Any:
-    """The adopting parent's continuation, streamed from its checkpoint under ``claim``."""
-    from dendrux.runtime.runner import resume_stream
+    """The adopting parent's continuation, streamed from its checkpoint under ``claim``.
 
-    return resume_stream(
+    Its failure handling is bound here, from the checkpoint the claim carries (a child's
+    when the parent is itself a subagent), so it is in force before any setup step.
+    """
+    from dendrux.runtime import _run_start, runner
+
+    return runner.resume_stream(
         parent_run_id,
         agent=parent,
         provider=parent._require_provider(),
         state_store=store,
         extra_notifier=notifier,
         _claimed=claim,
+        _failures=_run_start.failures_from_header(claim.loop_state),
     )
 
 
@@ -383,7 +388,7 @@ async def open_fanout_leaf(
     rules, is claimed by its own stream in this task, and the waits above it (single-child
     or fan-out) unwind leaf-first as each run below them ends.
     """
-    from dendrux.runtime.runner import resume_stream
+    from dendrux.runtime import _run_start, runner
 
     tree = await _managed_route.route_tree(
         root_agent, state.store, found.root_run_id, tenant_id=found.tenant_id
@@ -400,7 +405,7 @@ async def open_fanout_leaf(
         tool_results=tool_results,
         user_input=user_input,
     )
-    first = resume_stream(
+    first = runner.resume_stream(
         leaf.run_id,
         agent=leaf.agent,
         provider=leaf.agent._require_provider(),
@@ -410,6 +415,7 @@ async def open_fanout_leaf(
         extra_notifier=notifier,
         expected_pause_id=expected_pause_id,
         _tenant_explicit=tenant_explicit,
+        _failures=_run_start.CHILD_FAILURES,  # a leaf under a fan-out is always a subagent
     )
     waiting: list[_Waiting | WaitNode] = [
         wait if wait.version == 4 else _managed_route._waiting_of(wait)

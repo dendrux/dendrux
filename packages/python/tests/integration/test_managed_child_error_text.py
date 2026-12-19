@@ -375,3 +375,182 @@ async def test_root_continuation_setup_failure_text_is_unchanged(
 
     assert hits == ["raised"]
     assert events[-1].error == SECRET
+
+
+# ---------------------------------------------------------------------------
+# Early continuation setup: fallible steps before the run's record is read (round 3)
+# ---------------------------------------------------------------------------
+
+
+class _PauseReadFails:
+    """The store as the continuation sees it, with its pause-state read failing."""
+
+    def __init__(self, store: Any) -> None:
+        self._store = store
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._store, name)
+
+    async def get_pause_state(self, run_id: str) -> Any:
+        raise SecretError(SECRET)
+
+
+def _fail_early(monkeypatch: pytest.MonkeyPatch, step: str, agent_name: str) -> list[str]:
+    """Raise the sentinel once from one early continuation step of ``agent_name``'s run.
+
+    ``limits`` (the limits check before any branch), ``skills`` (the skill session
+    rebuild), ``pause_read`` (the pause-state read) or ``pause_load`` (pause reconstruction).
+    """
+    from dendrux.runtime import _run_resume_prep, _run_resume_stream
+    from dendrux.skills import _session
+
+    hits: list[str] = []
+
+    def armed(agent: Any) -> bool:
+        if getattr(agent, "name", None) != agent_name or hits:
+            return False
+        hits.append(step)
+        return True
+
+    target, attr = {
+        "limits": (_run_resume_stream, "ensure_agent_limits_fit"),
+        "skills": (_session, "continuation"),
+        "pause_read": (_run_resume_prep, "_read_resume_state"),
+        "pause_load": (_run_resume_prep, "_load_pause_state"),
+    }[step]
+    original = getattr(target, attr)
+
+    async def failing(*args: Any, **kwargs: Any) -> Any:
+        if step == "pause_read":
+            if armed(args[1]):
+                return await original(_PauseReadFails(args[0]), *args[1:], **kwargs)
+            return await original(*args, **kwargs)
+        agent = args[3] if step == "pause_load" else args[0]
+        if armed(agent):
+            raise SecretError(SECRET)
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(target, attr, failing)
+    return hits
+
+
+def _llms_saw(*llms: Any) -> str:
+    return "\n".join(repr(getattr(llm, "messages", [])) for llm in llms)
+
+
+def _early_workflow(store: Any, shape: str) -> tuple[Agent, str, list[Any]]:
+    """The workflow, the agent whose continuation fails early, and every provider.
+
+    ``leaf``: lead -> reviewer, the reviewer paused for approval. ``intermediate-leaf``:
+    lead -> mid, mid (which has its own subagent) paused for approval. ``intermediate-
+    adopted``: lead -> mid -> reviewer; the reviewer finishes and mid's adoption
+    continuation fails.
+    """
+    leaf_llm = RecoveryLLM([rec_call("publish", {"text": "d"}, "c1"), LLMResponse(text="ok")])
+    child = reviewer(leaf_llm, tools=[publish], require_approval=["publish"])
+    if shape == "leaf":
+        root_llm = RecoveryLLM([rec_call("reviewer", {"task": BRIEF}, "r1")])
+        return lead(store, root_llm, child), "reviewer", [root_llm, leaf_llm]
+    own_approval = shape == "intermediate-leaf"
+    mid_llm = RecoveryLLM(
+        [
+            rec_call("publish", {"text": "d"}, "m1")
+            if own_approval
+            else rec_call("reviewer", {"task": BRIEF}, "m1"),
+            LLMResponse(text="m"),
+        ]
+    )
+    below = reviewer(RecoveryLLM([LLMResponse(text="unused")])) if own_approval else child
+    mid = Agent(
+        name="mid",
+        description="Delegates the review.",
+        prompt="You delegate.",
+        provider=mid_llm,
+        subagents=[below],
+        **({"tools": [publish], "require_approval": ["publish"]} if own_approval else {}),
+    )
+    root_llm = RecoveryLLM([rec_call("mid", {"task": BRIEF}, "r1")])
+    return lead(store, root_llm, mid), "mid", [root_llm, mid_llm, leaf_llm]
+
+
+@pytest.mark.parametrize(
+    ("shape", "step"),
+    [
+        ("leaf", "limits"),
+        ("leaf", "skills"),
+        ("leaf", "pause_read"),
+        ("leaf", "pause_load"),
+        ("intermediate-leaf", "pause_read"),
+        ("intermediate-leaf", "pause_load"),
+        ("intermediate-adopted", "limits"),
+    ],
+)
+async def test_child_early_continuation_failure_text_appears_nowhere(
+    store: Any,
+    engine: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    shape: str,
+    step: str,
+) -> None:
+    root, failing, llms = _early_workflow(store, shape)
+    paused = await root.run("go", tenant_id=TENANT)
+    assert paused.status == RunStatus.WAITING_APPROVAL
+    hits = _fail_early(monkeypatch, step, failing)
+
+    with caplog.at_level(logging.DEBUG, logger="dendrux"):
+        stream = root.resume_stream(
+            paused.run_id, expected_pause_id=paused.pause_id, tenant_id=TENANT
+        )
+        events = [event async for event in stream]
+
+    assert hits == [step]
+    assert SECRET not in repr(events) and SECRET not in repr(stream.result)
+    errors = [e.error for e in events if e.error]
+    assert all(e == "SecretError: managed child failed" for e in errors)
+    # A leaf's failed attempt reaches the root-facing stream as its kind. An adopting
+    # parent's is not projected there at all (guard: never its text either).
+    assert bool(errors) == (shape != "intermediate-adopted")
+    dump = await _dump_all_rows(engine)
+    assert [line[:160] for line in dump.splitlines() if SECRET in line] == []
+    assert SECRET not in "\n".join(
+        record_text(r) for r in caplog.records if r.name.startswith("dendrux")
+    )
+    assert SECRET not in _llms_saw(*llms)
+
+
+@pytest.mark.parametrize("managed", [False, True], ids=["plain-root", "managed-root"])
+@pytest.mark.parametrize("step", ["limits", "skills", "pause_read", "pause_load"])
+async def test_root_early_continuation_failure_text_is_unchanged(
+    store: Any, engine: Any, monkeypatch: pytest.MonkeyPatch, step: str, managed: bool
+) -> None:
+    """Control: a root's own continuation (a managed root's too) keeps today's text."""
+    below = [reviewer(RecoveryLLM([LLMResponse(text="unused")]))] if managed else []
+    agent = Agent(
+        name="solo",
+        prompt="p",
+        provider=RecoveryLLM([rec_call("publish", {"text": "d"}, "c1")]),
+        tools=[publish],
+        require_approval=["publish"],
+        state_store=store,
+        subagents=below,
+    )
+    paused = await agent.run("go", tenant_id=TENANT)
+    assert paused.status == RunStatus.WAITING_APPROVAL
+    hits = _fail_early(monkeypatch, step, "solo")
+
+    stream = agent.resume_stream(paused.run_id, expected_pause_id=paused.pause_id, tenant_id=TENANT)
+    events = [event async for event in stream]
+
+    assert hits == [step]
+    assert events[-1].error == SECRET
+
+
+async def test_root_failure_selection_reads_nothing() -> None:
+    """A parentless run's fallback selection never touches the store (no extra root query)."""
+    from types import SimpleNamespace
+
+    from dendrux.runtime import _run_start
+
+    record = SimpleNamespace(id="r", parent_run_id=None)
+    assert await _run_start.failures_for(object(), record) is _run_start.ROOT_FAILURES

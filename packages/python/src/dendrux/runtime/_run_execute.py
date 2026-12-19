@@ -359,9 +359,7 @@ async def _run_once(
             run_id,
             state_store,
             getattr(agent, "_task_manager", None),
-            failures=_run_start.CHILD_FAILURES
-            if invocation is not None
-            else _run_start.ROOT_FAILURES,
+            failures=_run_start.entry_failures(invocation),
         )
 
         seed_kwargs: dict[str, Any] = {}

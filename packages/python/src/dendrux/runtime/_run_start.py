@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import dendrux.loops._helpers as _hooks
 import dendrux.runtime.state as _state
+from dendrux import _codes
 from dendrux._lifecycle import (
     STORAGE_FORMAT_CHECKPOINTED,
     StoredEventType,
@@ -41,6 +42,9 @@ from dendrux.runtime.state import (
 from dendrux.types import (
     IdempotencyConflictError,
     RunAlreadyActiveError,
+    RunEvent,
+    RunEventType,
+    RunResult,
     RunStatus,
 )
 
@@ -61,7 +65,6 @@ if TYPE_CHECKING:
     from dendrux.types import (
         CreateRunResult,
         Limits,
-        RunResult,
     )
 
 
@@ -148,6 +151,16 @@ async def _persist_child_failure(
     )
 
 
+async def _persist_root_failure(
+    store: StateStore, run_id: str, exc: Exception, *, safe_event: bool = False
+) -> bool:
+    """A root's failure: ``_persist_run_failure`` resolved when called, like the child's.
+
+    Both handlings then go through the one module-level writer, which stays a single seam.
+    """
+    return await _persist_run_failure(store, run_id, exc, safe_event=safe_event)
+
+
 @dataclass(frozen=True)
 class FailureHandling:
     """How a run's ordinary failure is persisted and shown: ``persist`` writes it, ``error_text``
@@ -156,9 +169,26 @@ class FailureHandling:
     persist: Callable[..., Awaitable[bool]]
     error_text: Callable[[Exception], str]
 
+    def error_event(self, run_id: str, exc: Exception, meta: dict[str, Any]) -> RunEvent:
+        """The RUN_ERROR event a stream ends with, carrying this handling's error text."""
+        error = self.error_text(exc)
+        result = RunResult(
+            run_id=run_id,
+            status=RunStatus.ERROR,
+            error=error,
+            error_info=_run_errors._provider_error_info(exc),
+            meta=meta,
+        )
+        return RunEvent(type=RunEventType.RUN_ERROR, run_result=result, run_id=run_id, error=error)
 
-ROOT_FAILURES = FailureHandling(_persist_run_failure, _run_errors._safe_error)
+
+ROOT_FAILURES = FailureHandling(_persist_root_failure, _run_errors._safe_error)
 CHILD_FAILURES = FailureHandling(_persist_child_failure, _run_errors._safe_child_error)
+
+
+def entry_failures(invocation: object | None) -> FailureHandling:
+    """The handling a fresh run's entry injects: a managed child's when it has an invocation."""
+    return CHILD_FAILURES if invocation is not None else ROOT_FAILURES
 
 
 def failures_from_header(loop_state: dict[str, Any] | None) -> FailureHandling:
@@ -176,12 +206,14 @@ async def failures_for(store: StateStore, record: RunRecord | None) -> FailureHa
     Read from the run's persisted managed header. A header that cannot be read for a run
     with a parent link counts as a child's, so an unreadable store never widens what is shown.
     """
-    if record is None or record.parent_run_id is None:
+    if record is None or getattr(record, "parent_run_id", None) is None:
         return ROOT_FAILURES
     try:
         child = await managed_child_header(store, record)
-    except Exception:
-        logger.debug("managed child header unreadable for run %s", record.id)
+    except Exception:  # noqa: BLE001, RUF100 - isolation point: an unreadable header fails closed.
+        _codes.log_code(
+            logger, _codes.MANAGED_STATE_INVALID, run_id=record.id, managed_reason="header_invalid"
+        )
         return CHILD_FAILURES
     return CHILD_FAILURES if child else ROOT_FAILURES
 

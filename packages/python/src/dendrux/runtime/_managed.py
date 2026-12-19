@@ -922,8 +922,12 @@ def routed_stream(
     notifier: Any,
     tenant_explicit: bool,
 ) -> RunStream:
-    """Route to a managed leaf. Definition refusals end with RUN_ERROR."""
-    from dendrux.runtime.runner import resume_stream
+    """Route to a managed leaf. Definition refusals end with RUN_ERROR.
+
+    A leaf below the root is a subagent: its child failure handling is bound when its
+    stream is created, before any setup step can fail.
+    """
+    from dendrux.runtime import _run_start, runner
     from dendrux.types import RunEvent, RunEventType
 
     async def open_first(
@@ -948,7 +952,7 @@ def routed_stream(
                 tool_results=tool_results,
                 user_input=user_input,
             )
-        first = resume_stream(
+        first = runner.resume_stream(
             leaf_id,
             agent=leaf,
             provider=leaf._require_provider(),
@@ -959,6 +963,7 @@ def routed_stream(
             expected_pause_id=expected_pause_id,
             _tenant_explicit=tenant_explicit,
             _on_definition_refusal=admitted.refusal_event if waiting else None,
+            _failures=_run_start.CHILD_FAILURES if waiting else _run_start.ROOT_FAILURES,
         )
         if not waiting:
             state.waiting = []

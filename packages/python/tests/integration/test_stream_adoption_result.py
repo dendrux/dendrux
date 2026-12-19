@@ -152,4 +152,5 @@ async def test_leaf_manifest_refusal_keeps_the_custom_stream_error(store, engine
         root.resume_stream(paused.run_id, tenant_id=TENANT, expected_pause_id=paused.pause_id)
     )
     assert event.type == RunEventType.RUN_ERROR and event.run_result.run_id == paused.run_id
-    assert "Invalid skill manifest" in event.error
+    # A managed leaf's ordinary failure shows its kind, not its text (0.8.1, T314).
+    assert event.error == "ValueError: managed child failed"
