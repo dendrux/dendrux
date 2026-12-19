@@ -12,12 +12,22 @@ from typing import TYPE_CHECKING, Any, NoReturn, cast
 from dendrux import _codes
 from dendrux._warnings import _developer_stacklevel
 from dendrux.errors import StoreCapabilityError
-from dendrux.runtime.state import StoreCapabilities
+from dendrux.runtime.state import StoreCapabilities, unclaimed_store
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    from dendrux.runtime._scoped_cancel import ScopedCancelStore
+    from dendrux.runtime.state import StateStore
+
 _REQUIREMENTS: dict[str, dict[str, tuple[str, ...]]] = {
+    "scoped_cancel": {
+        "get_cancel_run": ("tenant_id",),
+        "get_scoped_cancel_children_page": ("after", "limit", "tenant_id"),
+        "mark_scoped_cancel_requested": ("tenant_id",),
+        "settle_scoped_cancel_pause": ("tenant_id",),
+        "get_scoped_cancel_result": ("tenant_id",),
+    },
     "waiting_filter": {
         "list_runs": ("include_waiting",),
         "count_runs": ("include_waiting",),
@@ -148,6 +158,8 @@ def _check_method(store: Any, capability: str, method: str, keywords: tuple[str,
     )
     if missing:
         _refuse(store, capability, method, missing)
+    if capability == "scoped_cancel" and params["tenant_id"].default is not inspect.Parameter.empty:
+        _refuse(store, capability, method, ("tenant_id",))
 
 
 def require_managed_subagents(store: Any) -> StoreCapabilities:
@@ -232,3 +244,12 @@ def waiting_filter_reader(store: Any) -> Callable[..., Awaitable[str | None]] | 
     validate_capabilities(store)
     # Signature validation covers this optional method outside the required StateStore protocol.
     return cast("Callable[..., Awaitable[str | None]]", store.get_waiting_for)
+
+
+def scoped_cancel_store(store: StateStore) -> ScopedCancelStore | None:
+    """Validate the declaration on the underlying store and keep its call wrapper."""
+    target = unclaimed_store(store)
+    if target is None or not capabilities(target).scoped_cancel:
+        return None
+    validate_capabilities(target)
+    return cast("ScopedCancelStore", target)

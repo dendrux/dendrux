@@ -43,6 +43,10 @@ class _UpdatedRows:
     def __init__(self, rows: Sequence[Any]) -> None:
         self._rows = list(rows)
 
+    @property
+    def rows(self) -> Sequence[Any]:
+        return self._rows
+
     def first(self) -> Any:
         from types import SimpleNamespace
 

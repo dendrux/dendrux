@@ -55,6 +55,7 @@ CATEGORIES = (
     "atomic_completion",
     "recovery",
     "managed_subagents",
+    "scoped_cancel",
     "concurrency",
     "crash_recovery",
     "live_updates",

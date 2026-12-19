@@ -11,6 +11,7 @@ from dendrux.db.models import AgentRun, RunInbox
 from dendrux.errors import ManagedStateError
 from dendrux.runtime._bounds import MAX_SMALL_PAGE
 from dendrux.runtime._managed_limits import ManagedRunLimitError
+from dendrux.runtime._scoped_cancel import CancelChild, check_cancel_tenant
 from dendrux.runtime.durability import _safe_database_call, retry_transient_db
 from dendrux.runtime.state import (
     _TERMINAL_STATUS_VALUES,
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from dendrux.runtime._managed_fanout_store import BindManagedChildrenRequest
+    from dendrux.runtime._scoped_cancel import CancelTenant
     from dendrux.runtime.state import BindManagedChildRequest, TenantScope
 
     _AnyBind = BindManagedChildRequest | BindManagedChildrenRequest
@@ -175,6 +177,34 @@ class ManagedReads:
         A positive integer limit is capped at 500; empty parents return no rows.
         Do not load histories or validate/filter the raw header in this read.
         """
+        return await ManagedReads._cancel_child_rows(
+            self, parent_ids, after=after, limit=limit, tenant_id=tenant_id
+        )
+
+    @_safe_database_call
+    async def get_scoped_cancel_children_page(
+        self: Any,
+        parent_ids: Sequence[str],
+        *,
+        after: str | None,
+        limit: int,
+        tenant_id: CancelTenant,
+    ) -> list[CancelChild]:
+        """Return scoped children in raw cursor order, with their unvalidated headers."""
+        check_cancel_tenant(tenant_id)
+        rows = await self._cancel_child_rows(
+            parent_ids, after=after, limit=limit, tenant_id=tenant_id
+        )
+        return [CancelChild(child, parent, header) for child, parent, header in rows]
+
+    async def _cancel_child_rows(
+        self: Any,
+        parent_ids: Sequence[str],
+        *,
+        after: str | None,
+        limit: int,
+        tenant_id: TenantScope,
+    ) -> list[Any]:
         if type(limit) is not int or limit < 1:
             raise ValueError("limit must be a positive integer")
         if not parent_ids:
