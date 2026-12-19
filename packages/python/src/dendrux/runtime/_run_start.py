@@ -29,6 +29,7 @@ from dendrux.runtime import (
 )
 from dendrux.runtime._managed import DESCEND_KEY as MANAGED_DESCEND_KEY
 from dendrux.runtime._managed_cancel import (
+    managed_child_header,
     ManagedStopLifecycle,
 )
 from dendrux.runtime._run_errors import logger
@@ -46,6 +47,7 @@ from dendrux.types import (
 if TYPE_CHECKING:
     import asyncio
     from collections.abc import (
+        Awaitable,
         Callable,
     )
     from contextvars import Token
@@ -54,7 +56,7 @@ if TYPE_CHECKING:
     from dendrux.llm.base import LLMProvider
     from dendrux.loops.base import Loop, LoopNotifier, LoopRecorder
     from dendrux.runtime.context import DelegationContext
-    from dendrux.runtime.state import StateStore
+    from dendrux.runtime.state import RunRecord, StateStore
     from dendrux.runtime.tasks import RunTaskManager
     from dendrux.types import (
         CreateRunResult,
@@ -128,7 +130,10 @@ def _failure_finalize_fields(store: StateStore, exc: Exception) -> dict[str, Any
 async def _persist_child_failure(
     store: StateStore, run_id: str, exc: Exception, *, safe_event: bool = False
 ) -> bool:
-    """``_persist_run_failure`` for a managed child: its error text is a kind, not ``str(exc)``."""
+    """``_persist_run_failure`` for a managed child: its error text is a kind, not ``str(exc)``.
+
+    Both the event payload and the terminal fields come straight from safe fields.
+    """
     return await _persist_run_failure(
         store,
         run_id,
@@ -136,10 +141,40 @@ async def _persist_child_failure(
         safe_event=safe_event,
         payload=_run_errors._child_error_payload(exc),
         finalize={
-            **_failure_finalize_fields(store, exc),
             "error": _run_errors._safe_child_error(exc),
+            **_run_errors._error_store_kwargs(store, exc),
+            "total_usage": None,
         },
     )
+
+
+@dataclass(frozen=True)
+class FailureHandling:
+    """How a run's ordinary failure is persisted and shown: ``persist`` writes it, ``error_text``
+    is what a stream result carries. A managed child entry injects ``CHILD_FAILURES``."""
+
+    persist: Callable[..., Awaitable[bool]]
+    error_text: Callable[[Exception], str]
+
+
+ROOT_FAILURES = FailureHandling(_persist_run_failure, _run_errors._safe_error)
+CHILD_FAILURES = FailureHandling(_persist_child_failure, _run_errors._safe_child_error)
+
+
+async def failures_for(store: StateStore, record: RunRecord | None) -> FailureHandling:
+    """The failure handling for a continued run: a managed child's, else a root's.
+
+    Read from the run's persisted managed header. A header that cannot be read for a run
+    with a parent link counts as a child's, so an unreadable store never widens what is shown.
+    """
+    if record is None or record.parent_run_id is None:
+        return ROOT_FAILURES
+    try:
+        child = await managed_child_header(store, record)
+    except Exception:  # noqa: BLE001 - isolation: failure handling must not replace the run's error.
+        logger.debug("managed child header unreadable for run %s", record.id)
+        return CHILD_FAILURES
+    return CHILD_FAILURES if child else ROOT_FAILURES
 
 
 async def _stream_run_failure(
@@ -149,33 +184,10 @@ async def _stream_run_failure(
     notifier: LoopNotifier | None,
     run_id: str,
     exc: Exception,
+    failures: FailureHandling = ROOT_FAILURES,
 ) -> None:
     if store is not None and shared.get("claimed"):
-        await _persist_run_failure(store, run_id, exc, safe_event=True)
-    await _stream_failure_hooks(shared, recorder, notifier, run_id, exc)
-
-
-async def _stream_child_failure(
-    store: StateStore | None,
-    shared: dict[str, Any],
-    recorder: LoopRecorder | None,
-    notifier: LoopNotifier | None,
-    run_id: str,
-    exc: Exception,
-) -> None:
-    """``_stream_run_failure`` for a managed child: only a kind is persisted."""
-    if store is not None and shared.get("claimed"):
-        await _persist_child_failure(store, run_id, exc, safe_event=True)
-    await _stream_failure_hooks(shared, recorder, notifier, run_id, exc)
-
-
-async def _stream_failure_hooks(
-    shared: dict[str, Any],
-    recorder: LoopRecorder | None,
-    notifier: LoopNotifier | None,
-    run_id: str,
-    exc: Exception,
-) -> None:
+        await failures.persist(store, run_id, exc, safe_event=True)
     if not shared.get("existing_run"):
         try:
             await _hooks.record_run_failed(recorder, run_id, exc)
@@ -235,7 +247,7 @@ class _RunLifecycle(ManagedStopLifecycle):
     notifier_started: bool = False
     context_token: Token[DelegationContext | None] | None = None
     failure_write_started: bool = False
-    managed_child: bool = False
+    failures: FailureHandling = ROOT_FAILURES
 
     def _mark_notifier_started(self) -> None:
         self.notifier_started = True
@@ -276,8 +288,7 @@ class _RunLifecycle(ManagedStopLifecycle):
             return
         _run_observers._attach_run_error_meta(exc, self.run_id, meta)
         if self.owned and self.store is not None and not self.failure_write_started:
-            persist = _persist_child_failure if self.managed_child else _persist_run_failure
-            await persist(self.store, self.run_id, exc)
+            await self.failures.persist(self.store, self.run_id, exc)
         if self.started:
             await self._fail_sinks(exc, recorder, notifier)
 

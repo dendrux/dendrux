@@ -15,6 +15,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from dendrux import Agent
 from dendrux.db.models import AgentRun, RunEvent, ToolCallRecord
 from dendrux.store import RunStore
 from dendrux.types import LLMResponse, RunStatus, ToolCall
@@ -30,6 +31,9 @@ from tests.integration.test_managed_oneshot import (
     rows,
     scorer,
 )
+from tests.integration.test_managed_recovery import ContextLLM as RecoveryLLM
+from tests.integration.test_managed_recovery import call as rec_call
+from tests.integration.test_managed_recovery import publish, reviewer
 
 SECRET = "SENTINEL-child-ordinary-error-5d3e"
 
@@ -116,3 +120,161 @@ async def test_fanout_child_error_text_appears_nowhere(store: Any, engine: Any) 
     assert len(children) == 2 and {c.status for c in children} == {"error"}
     dump = await _dump_all_rows(engine)
     assert [line[:160] for line in dump.splitlines() if SECRET in line] == []
+
+
+# ---------------------------------------------------------------------------
+# Continuations: a resumed leaf and an adopting intermediate parent are children too
+# ---------------------------------------------------------------------------
+
+
+def _raise_on_second_call(index: int = 1) -> Any:
+    async def hook(call_index: int, run_id: str | None) -> None:
+        if call_index == index:
+            raise SecretError(SECRET)
+
+    return hook
+
+
+def _paused_leaf_workflow(store: Any, *, intermediate: bool) -> tuple[Agent, Agent]:
+    """lead -> reviewer (needs approval to publish); with ``intermediate`` lead -> mid -> reviewer.
+
+    The failing provider is the resumed leaf's, or (intermediate) the mid agent's own second
+    call, made when it adopts the leaf's report.
+    """
+    leaf_llm = RecoveryLLM(
+        [rec_call("publish", {"text": "d"}, "c1"), LLMResponse(text="reviewed")],
+        on_call=None if intermediate else _raise_on_second_call(),
+    )
+    leaf = reviewer(leaf_llm, tools=[publish], require_approval=["publish"])
+    if not intermediate:
+        return lead(store, RecoveryLLM([rec_call("reviewer", {"task": BRIEF}, "r1")]), leaf), leaf
+    mid = Agent(
+        name="mid",
+        description="Delegates the review.",
+        prompt="You delegate.",
+        provider=RecoveryLLM(
+            [rec_call("reviewer", {"task": BRIEF}, "m1")], on_call=_raise_on_second_call()
+        ),
+        subagents=[leaf],
+    )
+    return lead(store, RecoveryLLM([rec_call("mid", {"task": BRIEF}, "r1")]), mid), mid
+
+
+@pytest.mark.parametrize("intermediate", [False, True], ids=["leaf", "intermediate"])
+@pytest.mark.parametrize("entry", ["submit_approval", "resume_stream"])
+async def test_continued_child_error_text_appears_nowhere(
+    store: Any, engine: Any, entry: str, intermediate: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    root, _ = _paused_leaf_workflow(store, intermediate=intermediate)
+    paused = await root.run("go", tenant_id=TENANT)
+    assert paused.status == RunStatus.WAITING_APPROVAL
+    with caplog.at_level(logging.DEBUG, logger="dendrux"):
+        if entry == "submit_approval":
+            # The run-mode caller still receives the live exception (never persisted).
+            with pytest.raises(SecretError):
+                await root.submit_approval(
+                    paused.run_id,
+                    approved=True,
+                    expected_pause_id=paused.pause_id,
+                    tenant_id=TENANT,
+                )
+            result = None
+        else:
+            stream = root.resume_stream(
+                paused.run_id, expected_pause_id=paused.pause_id, tenant_id=TENANT
+            )
+            events = [event async for event in stream]
+            result = events[-1].run_result
+    assert SECRET not in repr(result) and SECRET not in repr(getattr(result, "meta", None))
+    failed = await rows(engine, AgentRun, AgentRun.status == "error")
+    assert failed and all(SECRET not in (r.error or "") for r in failed)
+    assert any("SecretError" in (r.error or "") for r in failed)
+    dump = await _dump_all_rows(engine)
+    assert [line[:160] for line in dump.splitlines() if SECRET in line] == []
+    assert SECRET not in "\n".join(
+        record_text(r) for r in caplog.records if r.name.startswith("dendrux")
+    )
+
+
+@pytest.mark.parametrize("entry", ["submit_approval", "resume_stream"])
+async def test_continued_root_error_text_is_unchanged(store: Any, engine: Any, entry: str) -> None:
+    """Control: a root's own continuation failure keeps today's text."""
+    agent = Agent(
+        name="solo",
+        prompt="p",
+        provider=RecoveryLLM(
+            [rec_call("publish", {"text": "d"}, "c1")], on_call=_raise_on_second_call()
+        ),
+        tools=[publish],
+        require_approval=["publish"],
+        state_store=store,
+    )
+    paused = await agent.run("go", tenant_id=TENANT)
+    assert paused.status == RunStatus.WAITING_APPROVAL
+    if entry == "submit_approval":
+        with pytest.raises(SecretError):
+            await agent.submit_approval(
+                paused.run_id, approved=True, expected_pause_id=paused.pause_id, tenant_id=TENANT
+            )
+    else:
+        stream = agent.resume_stream(
+            paused.run_id, expected_pause_id=paused.pause_id, tenant_id=TENANT
+        )
+        events = [event async for event in stream]
+        assert events[-1].error == SECRET
+    [row] = await rows(engine, AgentRun, AgentRun.id == paused.run_id)
+    assert row.status == "error" and row.error == SECRET
+
+
+class _StrRaisesError(RuntimeError):
+    def __str__(self) -> str:
+        raise ValueError("str() must not be called for a child failure")
+
+
+class StrRaisingLLM(ContextLLM):
+    async def complete(self, messages: Any, tools: Any = None, **kwargs: Any) -> LLMResponse:
+        self.calls += 1
+        raise _StrRaisesError()
+
+
+@pytest.mark.parametrize("entry", ["run", "stream"])
+async def test_child_failure_persists_when_the_exception_text_cannot_be_read(
+    store: Any, engine: Any, entry: str
+) -> None:
+    root_llm = ContextLLM([call("scorer", {"task": BRIEF}, "r1"), LLMResponse(text="root done")])
+    result = await drive(lead(store, root_llm, scorer(StrRaisingLLM([]))), entry)
+
+    assert result.status == RunStatus.SUCCESS
+    [child] = await rows(engine, AgentRun, AgentRun.parent_run_id == result.run_id)
+    assert child.status == "error" and child.error == "_StrRaisesError: managed child failed"
+    events = await rows(engine, RunEvent, RunEvent.agent_run_id == child.id)
+    [failed] = [e for e in events if e.event_type == "run.error"]
+    assert failed.data["error"] == child.error
+
+
+async def test_child_error_text_appears_in_no_span(store: Any) -> None:
+    """The OpenTelemetry notifier's spans (name, attributes, status, events) carry no sentinel."""
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from dendrux.notifiers.otel import OpenTelemetryNotifier
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    root_llm = ContextLLM([call("scorer", {"task": BRIEF}, "r1"), LLMResponse(text="root done")])
+    result = await lead(store, root_llm, scorer(RaisingLLM([]))).run(
+        "go", tenant_id=TENANT, notifier=OpenTelemetryNotifier(provider.get_tracer("t314"))
+    )
+
+    assert result.status == RunStatus.SUCCESS
+    spans = exporter.get_finished_spans()
+    assert spans
+    text = "\n".join(
+        repr(
+            (s.name, dict(s.attributes or {}), s.status, [(e.name, e.attributes) for e in s.events])
+        )
+        for s in spans
+    )
+    assert SECRET not in text

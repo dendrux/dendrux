@@ -359,7 +359,9 @@ async def _run_once(
             run_id,
             state_store,
             getattr(agent, "_task_manager", None),
-            managed_child=invocation is not None,
+            failures=_run_start.CHILD_FAILURES
+            if invocation is not None
+            else _run_start.ROOT_FAILURES,
         )
 
         seed_kwargs: dict[str, Any] = {}
@@ -598,7 +600,7 @@ async def _run_preclaimed(frame: _PreclaimedChild, notifier: LoopNotifier | None
         claimed_store(branch.store, branch.child_run_id, claim),
         branch.child._task_manager,
         owned=True,
-        managed_child=True,
+        failures=_run_start.CHILD_FAILURES,
     )
     if lifecycle.manager is not None:
         lifecycle.manager.register_current(branch.child_run_id)

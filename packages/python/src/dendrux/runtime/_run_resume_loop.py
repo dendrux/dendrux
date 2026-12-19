@@ -291,12 +291,14 @@ async def _handle_resume_failure(
     exc: Exception,
     progress: _run_contracts._ResumeProgress,
     meta: dict[str, Any],
+    record: RunRecord | None = None,
 ) -> None:
     if progress._can_release(ctx, exc) and _resume_release_supported(store, status):
         await _try_resume_release(store, run_id, status, ctx, exc)
         return
     _run_observers._attach_run_error_meta(exc, run_id, meta)
-    await _run_start._persist_run_failure(store, run_id, exc)
+    failures = await _run_start.failures_for(store, record)
+    await failures.persist(store, run_id, exc)
     await _resume_failure_hooks(ctx, run_id, exc)
 
 

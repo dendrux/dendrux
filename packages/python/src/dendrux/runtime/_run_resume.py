@@ -422,6 +422,7 @@ async def _resume_core(
                 exc,
                 progress,
                 _run_resume_loop._resume_warning_meta(ctx, mcp_meta),
+                run_record,
             )
             raise
         finally:

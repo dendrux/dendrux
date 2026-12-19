@@ -405,7 +405,8 @@ async def _finish_stream_resume_failure(
     exc: Exception,
 ) -> RunStatus:
     if store is not None and _stream_resume_started(_shared):
-        await _run_start._persist_run_failure(store, run_id, exc, safe_event=True)
+        failures = _shared.get("failures", _run_start.ROOT_FAILURES)
+        await failures.persist(store, run_id, exc, safe_event=True)
     try:
         if err_ctx is not None:
             await _hooks.record_run_failed(err_ctx.recorder, run_id, exc)
@@ -513,7 +514,7 @@ async def _resume_error_event(
         and (isinstance(exc, (GovernanceMismatchError, SkillContinuityError)) or exc is images)
     ):
         return await on_definition_refusal(exc)
-    error = _run_errors._safe_error(exc)
+    error = shared.get("failures", _run_start.ROOT_FAILURES).error_text(exc)
     result = RunResult(
         run_id=run_id,
         status=status,
@@ -623,6 +624,7 @@ def resume_stream(
                 claim.expected,
             )
             _shared["expected_status"] = expected
+            _shared["failures"] = await _run_start.failures_for(store, run_record)
             progress = _shared["progress"] = _run_contracts._ResumeProgress()
 
             # 5. Prepare (shared helper: history, notifier, frame capability). Lifecycle
