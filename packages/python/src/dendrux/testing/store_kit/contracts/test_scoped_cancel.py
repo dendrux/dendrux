@@ -9,7 +9,7 @@ import pytest
 from dendrux._lifecycle import CancelReason, StoredEventType
 from dendrux.runtime._bounds import MAX_SMALL_PAGE
 from dendrux.runtime._capabilities import scoped_cancel_store
-from dendrux.runtime.state import MANAGED_HEADER_KEY, UNSCOPED, ManagedHeader, StoreCapabilities
+from dendrux.runtime.state import MANAGED_HEADER_KEY, UNSCOPED, ManagedHeader
 from dendrux.testing.store_kit.contracts._marks import contract
 from dendrux.testing.store_kit.contracts._support import (
     RECLAIM,
@@ -25,12 +25,6 @@ if TYPE_CHECKING:
     from dendrux.testing.store_kit._kit import Kit
 
 scoped = contract("scoped_cancel", needs=("scoped_cancel",))
-
-
-def test_scoped_cancel_default_preserves_positional_construction() -> None:
-    caps = StoreCapabilities(1, True, True, True, True, True, "single_process", True, True, True)
-    assert caps.waiting_filter
-    assert caps.scoped_cancel is False
 
 
 @scoped

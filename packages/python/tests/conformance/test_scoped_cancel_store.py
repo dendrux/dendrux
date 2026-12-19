@@ -12,6 +12,12 @@ from dendrux.runtime.stores.sql.base import SQLStateStore
 from dendrux.store import _InitOnFirstUse
 
 
+def test_scoped_cancel_default_preserves_positional_construction() -> None:
+    caps = StoreCapabilities(1, True, True, True, True, True, "single_process", True, True, True)
+    assert caps.waiting_filter
+    assert caps.scoped_cancel is False
+
+
 def test_scoped_cancel_discovery_refuses_an_incomplete_declaration() -> None:
     async def get_cancel_run(run_id, *, tenant_id):
         raise AssertionError("scope validation should not call the method")

@@ -161,12 +161,14 @@ EXPECTED_MRO = {
 # 0.8 (T3): the _SqlFanout mixin adds bind_managed_children and get_managed_children (two
 # more wrapped public members) and its private batch-bind helpers; _bind_child takes the
 # keyword-only trusted ``blocked`` evidence of a batch child.
+# 0.8.1 (T312): five wrapped scoped cancel methods, two private SQL helpers, and
+# a tenant predicate argument on _cas_finalize. The store MRO is unchanged.
 # Readable snapshots are retained in the task evidence, not loaded by this test.
 BASELINE = {
-    "SQLStateStore": (106, "3cce8c685f7013262e17f0e68c579ca2487c7b6cf60a179f869b450f57468821"),
-    "SQLiteStateStore": (105, "781aa7f7fc25badf805b95c7bbce74692037ec45cf892404e8f2763940646662"),
-    "PostgresStateStore": (106, "b8b243254ef4fe7cd36ace4455c0287257d752850ba6c1a43aa6f81906e9c39c"),
-    "MySQLStateStore": (105, "f67c47e67b1ed2379447bda73e86ecd2142976c5e2d9dc09d0c54889dc11c9a2"),
+    "SQLStateStore": (111, "f02515900b7fc71f8f5a394f16c21fdd30dad56968ce3230054654fcbc1a8be0"),
+    "SQLiteStateStore": (110, "617609ac466f7a068c51f43f1b8033bb40f7abb50a3076a58f5a2532374d3efe"),
+    "PostgresStateStore": (111, "d01cd2ac1250df4d9701f9c3853519fdab8bd58e8d431e5b74e13d2d6f5cb9e6"),
+    "MySQLStateStore": (110, "3ba221f95264ad41da677e3d317978160c56b6414c71c8164c42ededb55c416c"),
 }
 
 
