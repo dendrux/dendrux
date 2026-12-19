@@ -24,3 +24,5 @@ MAX_SUBTREE_ROWS = 10_000
 MAX_SUBTREE_DEPTH = 100
 # RunStore.get_subtree() descendant bound when max_nodes is omitted (since 0.7.0).
 SUBTREE_MAX_NODES_DEFAULT = 10_000
+
+CONTROL_EVENT_LIMIT = 100

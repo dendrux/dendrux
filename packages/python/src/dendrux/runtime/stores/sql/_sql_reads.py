@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any, cast
 
-from sqlalchemy import ColumnElement, and_, case, func, select
+from sqlalchemy import ColumnElement, and_, case, func, or_, select
 from sqlalchemy.orm import defer
 
 from dendrux._lifecycle import StoredEventType
@@ -16,7 +16,13 @@ from dendrux._meta_keys import (
     STOP_REASON_META_KEY,
 )
 from dendrux.db.models import AgentRun, RunInbox, ToolCallRecord
-from dendrux.runtime._bounds import DEFAULT_LIST_LIMIT, DEFAULT_READ_LIMIT, MAX_PAGE, MAX_SMALL_PAGE
+from dendrux.runtime._bounds import (
+    CONTROL_EVENT_LIMIT,
+    DEFAULT_LIST_LIMIT,
+    DEFAULT_READ_LIMIT,
+    MAX_PAGE,
+    MAX_SMALL_PAGE,
+)
 from dendrux.runtime._bounds import IN_CHUNK as _IN_CHUNK
 from dendrux.runtime._scoped_cancel import (
     CancelResultView,
@@ -51,6 +57,7 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from sqlalchemy import Select
+    from sqlalchemy.ext.asyncio import AsyncSession
 
     from dendrux.runtime._scoped_cancel import CancelTenant
 
@@ -68,9 +75,6 @@ def _waiting_for_expression(store: _StoreHost) -> ColumnElement[str | None]:
         ),
         else_=None,
     )
-
-
-_CANCEL_REPLAY_LIMIT = 100
 
 
 def _cancel_run_query(run_id: str, tenant_id: CancelTenant) -> Select[tuple[AgentRun]]:
@@ -121,6 +125,39 @@ def _cancel_id_aggregate(
             func.json_group_array(array) if dialect == "sqlite" else func.json_arrayagg(array)
         )
     return select(aggregate).scalar_subquery()
+
+
+async def _cancel_note_ids(
+    session: AsyncSession, run_id: str, tenant_id: CancelTenant
+) -> tuple[str, ...]:
+    owner = (
+        select(AgentRun.id)
+        .where(
+            AgentRun.id == run_id,
+            AgentRun.tenant_id.is_not_distinct_from(tenant_id),
+            AgentRun.status.in_(_TERMINAL_STATUS_VALUES),
+        )
+        .exists()
+    )
+    statement = (
+        select(RunInbox.created_at, RunInbox.id)
+        .where(RunInbox.run_id == run_id, RunInbox.delivered_at.is_(None), owner)
+        .order_by(RunInbox.created_at, RunInbox.id)
+        .limit(MAX_SMALL_PAGE)
+    )
+    found: list[str] = []
+    page = (await session.execute(statement)).all()
+    while page:
+        found.extend(row.id for row in page)
+        if len(page) < MAX_SMALL_PAGE:
+            break
+        stamp, note_id = page[-1]
+        after = or_(
+            RunInbox.created_at > stamp,
+            and_(RunInbox.created_at == stamp, RunInbox.id > note_id),
+        )
+        page = (await session.execute(statement.where(after))).all()
+    return tuple(found)
 
 
 class _SqlReads(_StoreHost):
@@ -443,7 +480,7 @@ class _SqlReads(_StoreHost):
     async def get_scoped_cancel_result(
         self, run_id: str, *, tenant_id: CancelTenant
     ) -> CancelResultView | None:
-        """Read the authorized result and bounded ID-only metadata in one statement."""
+        """Read the authorized result with replay metadata and scoped pages of note IDs."""
         statement = _cancel_run_query(run_id, tenant_id)
         async with self._session_factory() as session:
             dialect = session.get_bind().dialect.name
@@ -457,41 +494,33 @@ class _SqlReads(_StoreHost):
                     ToolCallRecord.replayed_at.is_not(None),
                     _run_in_scope(run_id, tenant_id),
                 ),
-                limit=_CANCEL_REPLAY_LIMIT + 1,
-            )
-            notes = _cancel_id_aggregate(
-                dialect,
-                RunInbox.id,
-                RunInbox.created_at,
-                RunInbox.id,
-                predicate=and_(
-                    RunInbox.run_id == run_id,
-                    RunInbox.delivered_at.is_(None),
-                    _run_in_scope(run_id, tenant_id),
-                ),
-                limit=MAX_SMALL_PAGE,
+                limit=CONTROL_EVENT_LIMIT + 1,
             )
             row = (
                 await session.execute(
                     statement.add_columns(
                         case((AgentRun.last_reclaimed_at.is_not(None), replayed)),
-                        case((AgentRun.status.in_(_TERMINAL_STATUS_VALUES), notes)),
                     )
                 )
             ).one_or_none()
-        if row is None:
-            return None
-        record = _run_to_record(row[0])
+            if row is None:
+                return None
+            record = _run_to_record(row[0])
+            notes = (
+                await _cancel_note_ids(session, run_id, tenant_id)
+                if record.status in _TERMINAL_STATUS_VALUES
+                else ()
+            )
         replayed_ids = _ordered_cancel_ids(row[1])
         recovery = None
         if record.last_reclaimed_at is not None:
             recovery = RecoveryInfo(
                 record.reclaim_attempts,
                 record.last_reclaimed_at,
-                list(replayed_ids[:_CANCEL_REPLAY_LIMIT]),
-                len(replayed_ids) > _CANCEL_REPLAY_LIMIT,
+                list(replayed_ids[:CONTROL_EVENT_LIMIT]),
+                len(replayed_ids) > CONTROL_EVENT_LIMIT,
             )
-        return CancelResultView(record, recovery, _ordered_cancel_ids(row[2]))
+        return CancelResultView(record, recovery, notes)
 
     async def get_waiting_for(
         self, run_id: str, *, tenant_id: TenantScope = UNSCOPED

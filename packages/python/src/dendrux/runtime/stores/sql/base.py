@@ -361,7 +361,6 @@ class SQLStateStore(
         managed_subagents=True,
         managed_fanout=True,
         waiting_filter=True,
-        scoped_cancel=True,
     )
 
     def _insert(self, table: Any) -> Any:

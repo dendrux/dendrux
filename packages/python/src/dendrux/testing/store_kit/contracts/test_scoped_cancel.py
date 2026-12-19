@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from dendrux.runtime._bounds import MAX_SMALL_PAGE
 from dendrux.runtime._capabilities import scoped_cancel_store
-from dendrux.runtime.state import StoreCapabilities
+from dendrux.runtime.state import MANAGED_HEADER_KEY, UNSCOPED, ManagedHeader, StoreCapabilities
 from dendrux.testing.store_kit.contracts._marks import contract
 from dendrux.testing.store_kit.contracts._support import (
     RECLAIM,
@@ -131,3 +132,81 @@ async def test_scoped_cancel_result_preserves_recovery(dendrux_kit: Kit) -> None
     assert result.recovery.replayed_tool_calls == ["replayed"]
     assert result.recovery.reclaim_attempts == 1
     assert await scoped_store.get_scoped_cancel_result(run_id, tenant_id=None) is None
+
+
+@contract("scoped_cancel", needs=("scoped_cancel", "checkpointing"), format2=True)
+async def test_scoped_cancel_children_preserve_unvalidated_headers(dendrux_kit: Kit) -> None:
+    store = dendrux_kit.store
+    adapter = scoped_cancel_store(store)
+    assert adapter is not None
+    parent = await dendrux_kit.new_run(tenant_id="t")
+    sibling = await dendrux_kit.new_run(tenant_id="t")
+    children = [await dendrux_kit.new_run(parent_run_id=parent, tenant_id="t") for _ in range(2)]
+    headers = ["malformed", ManagedHeader(sibling, ("child",), sibling, ulid()).to_dict()]
+    for child, header in zip(children, headers, strict=True):
+        await store.checkpoint_step(
+            child,
+            claim_epoch=0,
+            loop_state={"v": 1, "loop": "react", "phase": "dispatch", MANAGED_HEADER_KEY: header},
+            pii_mapping=None,
+            trace=None,
+        )
+    page = await adapter.get_scoped_cancel_children_page(
+        [parent], after=None, limit=10, tenant_id="t"
+    )
+    assert {row.child_id: row.header for row in page} == dict(zip(children, headers, strict=True))
+    assert all(row.parent_id == parent for row in page)
+
+
+@scoped
+@pytest.mark.parametrize("invalid", [UNSCOPED, "", 1])
+async def test_scoped_cancel_refuses_invalid_tenants(dendrux_kit: Kit, invalid: Any) -> None:
+    adapter = scoped_cancel_store(dendrux_kit.store)
+    assert adapter is not None
+    run_id = ulid()
+    with pytest.raises(ValueError):
+        await adapter.get_cancel_run(run_id, tenant_id=invalid)
+    with pytest.raises(ValueError):
+        await adapter.get_scoped_cancel_children_page([], after=None, limit=1, tenant_id=invalid)
+    with pytest.raises(ValueError):
+        await adapter.mark_scoped_cancel_requested([], tenant_id=invalid)
+    with pytest.raises(ValueError):
+        await adapter.settle_scoped_cancel_pause(run_id, tenant_id=invalid)
+    with pytest.raises(ValueError):
+        await adapter.get_scoped_cancel_result(run_id, tenant_id=invalid)
+
+
+@scoped
+async def test_scoped_cancel_mark_refuses_an_oversized_frontier(dendrux_kit: Kit) -> None:
+    store = dendrux_kit.store
+    adapter = scoped_cancel_store(store)
+    assert adapter is not None
+    run_id = await dendrux_kit.new_run(tenant_id="t")
+    with pytest.raises(ValueError):
+        await adapter.mark_scoped_cancel_requested(
+            [run_id, *(ulid() for _ in range(MAX_SMALL_PAGE))], tenant_id="t"
+        )
+    assert not await store.is_cancel_requested(run_id)
+
+
+@scoped
+async def test_scoped_cancel_string_tenant_excludes_null_tenant(dendrux_kit: Kit) -> None:
+    store = dendrux_kit.store
+    adapter = scoped_cancel_store(store)
+    assert adapter is not None
+    run_id = await dendrux_kit.paused_run(tenant_id=None)
+    assert await adapter.get_cancel_run(run_id, tenant_id="t") is None
+    assert await adapter.mark_scoped_cancel_requested([run_id], tenant_id="t") == ()
+    assert await adapter.mark_scoped_cancel_requested([run_id], tenant_id=None)
+    assert not await adapter.settle_scoped_cancel_pause(run_id, tenant_id="t")
+    assert await adapter.get_scoped_cancel_result(run_id, tenant_id="t") is None
+
+
+@contract("scoped_cancel", needs=("scoped_cancel", "checkpointing"), format2=True)
+async def test_scoped_cancel_mark_reports_a_real_claim_epoch(dendrux_kit: Kit) -> None:
+    adapter = scoped_cancel_store(dendrux_kit.store)
+    assert adapter is not None
+    run_id, claim = await dendrux_kit.claimed_run(tenant_id="t")
+    [mark] = await adapter.mark_scoped_cancel_requested([run_id], tenant_id="t")
+    assert mark.claim_epoch == claim.claim_epoch
+    assert mark.claim_epoch is not None and mark.claim_epoch > 0

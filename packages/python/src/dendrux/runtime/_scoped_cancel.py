@@ -44,7 +44,7 @@ class CancelMark:
 
 @dataclass(frozen=True)
 class CancelResultView:
-    """Authorized run and bounded cancellation result metadata."""
+    """Authorized run, bounded recovery metadata and undelivered note IDs."""
 
     record: RunRecord
     recovery: RecoveryInfo | None

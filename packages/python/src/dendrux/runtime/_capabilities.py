@@ -21,13 +21,6 @@ if TYPE_CHECKING:
     from dendrux.runtime.state import StateStore
 
 _REQUIREMENTS: dict[str, dict[str, tuple[str, ...]]] = {
-    "scoped_cancel": {
-        "get_cancel_run": ("tenant_id",),
-        "get_scoped_cancel_children_page": ("after", "limit", "tenant_id"),
-        "mark_scoped_cancel_requested": ("tenant_id",),
-        "settle_scoped_cancel_pause": ("tenant_id",),
-        "get_scoped_cancel_result": ("tenant_id",),
-    },
     "waiting_filter": {
         "list_runs": ("include_waiting",),
         "count_runs": ("include_waiting",),
@@ -91,6 +84,13 @@ _REQUIREMENTS: dict[str, dict[str, tuple[str, ...]]] = {
         "bind_managed_children": (),
         "get_managed_children": ("tenant_id",),
     },
+}
+_SCOPED_CANCEL_REQUIREMENTS = {
+    "get_cancel_run": ("tenant_id",),
+    "get_scoped_cancel_children_page": ("after", "limit", "tenant_id"),
+    "mark_scoped_cancel_requested": ("tenant_id",),
+    "settle_scoped_cancel_pause": ("tenant_id",),
+    "get_scoped_cancel_result": ("tenant_id",),
 }
 # Managed subagents need every durability promise the bind and adoption rely on.
 _MANAGED_PREREQUISITES = (
@@ -251,5 +251,14 @@ def scoped_cancel_store(store: StateStore) -> ScopedCancelStore | None:
     target = unclaimed_store(store)
     if target is None or not capabilities(target).scoped_cancel:
         return None
-    validate_capabilities(target)
+    adapter = _capability_target(target)
+    absent = object()
+    if all(
+        inspect.getattr_static(adapter, method, absent) is absent
+        for method in _SCOPED_CANCEL_REQUIREMENTS
+    ):
+        _codes.log_code(logger, _codes.SCOPED_CANCEL_LEGACY, run_id=None)
+        return None
+    for method, keywords in _SCOPED_CANCEL_REQUIREMENTS.items():
+        _check_method(adapter, "scoped_cancel", method, keywords)
     return cast("ScopedCancelStore", target)

@@ -50,6 +50,7 @@ class _SqlLifecycle(_SqlEvidence, ManagedReads):
         return self.id_in(column, run_ids)
 
     def _frontier_scope(self, statement: Any, tenant_id: TenantScope) -> Any:
+        from dendrux.db.models import AgentRun
         from dendrux.runtime.state import _check_scope
 
         if isinstance(tenant_id, _Unscoped):
@@ -145,10 +146,7 @@ class _SqlLifecycle(_SqlEvidence, ManagedReads):
                     iteration_count=None,
                     total_usage=None,
                     pii_mapping=None,
-                    scoped_cancel_guard=and_(
-                        AgentRun.tenant_id.is_not_distinct_from(tenant_id),
-                        AgentRun.cancel_requested.is_(True),
-                    ),
+                    scoped_cancel_owner=AgentRun.tenant_id.is_not_distinct_from(tenant_id),
                 )
                 if not won:
                     return False
@@ -194,6 +192,9 @@ class _SqlLifecycle(_SqlEvidence, ManagedReads):
             pii_mapping: Final guardrail PII mapping. Persists past finalize
                 (audit-first — framework never auto-clears).
         """
+        from sqlalchemy import update
+
+        from dendrux.db.models import AgentRun
 
         async def _attempt() -> bool:
             async with self._session_factory() as session:
@@ -385,6 +386,10 @@ class _SqlLifecycle(_SqlEvidence, ManagedReads):
         info = (event_data or {}).get("error_info")
         if info is None:
             return
+        from sqlalchemy import update
+
+        from dendrux.db.models import AgentRun
+
         old_meta = await session.scalar(select(AgentRun.meta).where(AgentRun.id == run_id))
         await session.execute(
             update(AgentRun)
@@ -406,7 +411,7 @@ class _SqlLifecycle(_SqlEvidence, ManagedReads):
         pii_mapping: dict[str, str] | None,
         failure_reason: str | None = None,
         claim_epoch: int | None = None,
-        scoped_cancel_guard: ColumnElement[bool] | None = None,
+        scoped_cancel_owner: ColumnElement[bool] | None = None,
     ) -> bool:
         # updated_at is filled by the model's onupdate hook (Python aware-UTC).
         values: dict[str, Any] = {
@@ -419,13 +424,11 @@ class _SqlLifecycle(_SqlEvidence, ManagedReads):
         predicate: ColumnElement[bool] = AgentRun.status.in_(allowed_current_statuses)
         if claim_epoch is not None:
             predicate = and_(predicate, AgentRun.claim_epoch == claim_epoch)
-        if scoped_cancel_guard is not None:
-            predicate = and_(predicate, scoped_cancel_guard)
-        read_predicate = AgentRun.id == run_id
-        values["loop_state"] = await self._finalizing_loop_state(
-            session,
-            and_(read_predicate, predicate) if scoped_cancel_guard is not None else read_predicate,
-        )
+        read_predicate: ColumnElement[bool] = AgentRun.id == run_id
+        if scoped_cancel_owner is not None:
+            predicate = and_(predicate, scoped_cancel_owner, AgentRun.cancel_requested.is_(True))
+            read_predicate = and_(read_predicate, scoped_cancel_owner)
+        values["loop_state"] = await self._finalizing_loop_state(session, read_predicate)
         values.update(
             await _sql_support._final_output_values(
                 session,
@@ -503,6 +506,9 @@ class _SqlLifecycle(_SqlEvidence, ManagedReads):
         The terminal-status guard is part of the SQL UPDATE — no race
         window between read and write.
         """
+        from sqlalchemy import update
+
+        from dendrux.db.models import AgentRun
 
         async def _attempt() -> bool:
             async with self._session_factory() as session:
@@ -538,6 +544,8 @@ class _SqlLifecycle(_SqlEvidence, ManagedReads):
         """
         from sqlalchemy import select
 
+        from dendrux.db.models import AgentRun
+
         async def _attempt() -> None:
             async with self._session_factory() as session:
                 if claim_epoch is not None:
@@ -565,6 +573,7 @@ class _SqlLifecycle(_SqlEvidence, ManagedReads):
 
     async def is_cancel_requested(self, run_id: str) -> bool:
         """Read ``cancel_requested`` flag. False for missing runs."""
+        from dendrux.db.models import AgentRun
 
         async def _attempt() -> bool:
             async with self._session_factory() as session:
@@ -585,6 +594,9 @@ class _SqlLifecycle(_SqlEvidence, ManagedReads):
 
     async def touch_progress(self, run_id: str, *, claim_epoch: int | None = None) -> bool:
         """Renew only a running run with the supplied epoch, in one statement."""
+        from sqlalchemy import update
+
+        from dendrux.db.models import AgentRun
 
         async def _attempt() -> bool:
             async with self._session_factory() as session:
