@@ -155,7 +155,6 @@ async def test_busy_worker_does_not_extend_double_cancelled_store_write(
             blocking = asyncio.create_task(cursor._conn._execute(hold_worker))
             await busy.wait()
             stepped.set()
-            await asyncio.Event().wait()
         return await fetchall(cursor)
 
     monkeypatch.setattr(aiosqlite.Cursor, "fetchall", pause_stepped_read)
