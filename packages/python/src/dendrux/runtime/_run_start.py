@@ -222,13 +222,15 @@ async def claimed_failures(store: StateStore, run_id: str, claim: object) -> Fai
 
     A ``ClaimResult`` carries the checkpoint, so its header decides (no read). A bare
     epoch does not: the run is read once, and its header only when it has a parent link.
-    An unreadable run fails closed to a child's.
+    An unreadable or missing run fails closed to a child's.
     """
     if isinstance(claim, ClaimResult) and claim.loop_state is not None:
         return failures_from_header(claim.loop_state)
     try:
         record = await store.get_run(run_id)
     except Exception:  # noqa: BLE001, RUF100 - isolation point: an unreadable run fails closed.
+        record = None
+    if record is None:
         _codes.log_code(
             logger, _codes.MANAGED_STATE_INVALID, run_id=run_id, managed_reason="header_invalid"
         )

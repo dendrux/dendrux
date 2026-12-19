@@ -819,3 +819,24 @@ async def test_claimed_failures_reads_nothing_with_a_checkpoint_and_fails_closed
 
     store = SimpleNamespace(get_run=unreadable)
     assert await _run_start.claimed_failures(store, run_id, 1) is _run_start.CHILD_FAILURES
+
+
+async def test_claimed_failures_fails_closed_when_the_run_is_missing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A missing run row is unclassified: it gets a child's handling, like an unreadable one."""
+    from types import SimpleNamespace
+
+    from dendrux.runtime import _run_start
+
+    run_id = "01JC0000000000000000000000"
+
+    async def missing(run_id: str) -> Any:
+        return None
+
+    store = SimpleNamespace(get_run=missing)
+    with caplog.at_level(logging.DEBUG, logger="dendrux"):
+        handling = await _run_start.claimed_failures(store, run_id, 1)
+
+    assert handling is _run_start.CHILD_FAILURES
+    assert any("managed_state_invalid" in record_text(r) for r in caplog.records)
