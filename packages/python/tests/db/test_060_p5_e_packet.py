@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy import event, insert, select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError, OperationalError
 
 from dendrux.db.models import AgentRun
 from dendrux.errors import PersistenceError, StatementTooLargeError, StoreOutcomeUnknown
@@ -110,6 +110,8 @@ async def test_an_oversized_insert_fails_safe_and_the_store_survives(
 async def test_an_oversized_executemany_fails_safe_and_the_store_survives(
     migrated_url: str,  # noqa: F811
 ) -> None:
+    """asyncmy 0.2.x loses the connection (OperationalError); 0.3.x raises InternalError instead."""
+
     packet = await server_packet(migrated_url)
     store = MySQLStateStore.from_url(migrated_url)
     try:
@@ -124,12 +126,17 @@ async def test_an_oversized_executemany_fails_safe_and_the_store_survives(
             }
             for _ in range(2)
         ]
-        with pytest.raises(OperationalError) as caught:
+        # asyncmy 0.2.x reports a lost connection (OperationalError, 2006/2013). asyncmy 0.3.x
+        # reports the same write as InternalError "Packet sequence number wrong". Both fail safe.
+        with pytest.raises(DBAPIError) as caught:
             async with store._session_factory() as session:
                 await session.execute(insert(AgentRun), rows)
                 await session.commit()
-        # Not an answer from the server but a lost connection: the existing connection-loss path.
-        assert classify_error(caught.value).kind in ("connection_lost", "statement_too_large")
+        if isinstance(caught.value, OperationalError):
+            # Not an answer from the server but a lost connection: the connection-loss path.
+            assert classify_error(caught.value).kind in ("connection_lost", "statement_too_large")
+        else:
+            assert "Packet sequence number wrong" in str(caught.value)
         assert await run_ids(store) == set()
         run_id = generate_ulid()
         await store.create_run(run_id, "agent")
