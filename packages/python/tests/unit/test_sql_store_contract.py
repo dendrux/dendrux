@@ -129,13 +129,15 @@ def test_parent_cursors_keep_their_own_membership_bindings():
     assert ["a"] in parameters and ["b"] in parameters
 
 
-@pytest.mark.parametrize("code", [None, "08006", "23505", "42601"])
-def test_precommit_operational_errors_keep_legacy_retryability(code):
+@pytest.mark.parametrize(
+    "code,transient", [(None, True), ("08006", True), ("23505", False), ("42601", False)]
+)
+def test_precommit_operational_errors_keep_legacy_retryability(code, transient):
     class DriverError(Exception):
         sqlstate = code
 
     error = OperationalError("PRIVATE-DRIVER-SENTINEL", {}, DriverError())
-    assert durability.is_transient_db_error(error)
+    assert durability.is_transient_db_error(error) is transient
 
 
 @pytest.mark.parametrize("code", ["40P01", "40001", "55P03"])

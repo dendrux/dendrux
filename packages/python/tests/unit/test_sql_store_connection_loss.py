@@ -35,7 +35,7 @@ def test_nonconnection_shutdown_codes_keep_wrapper_precedence(code, wrapper, exp
         ("57P03", "connection_lost", True, True),
         ("53300", "other", True, True),
         ("57014", "other", False, False),
-        ("23505", "unique_violation", False, True),
+        ("23505", "unique_violation", False, False),
         ("42P01", "missing_table", False, False),
         ("42703", "missing_column", False, False),
         ("40001", "deadlock_or_serialization", True, True),
