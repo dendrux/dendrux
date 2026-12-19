@@ -661,20 +661,21 @@ def run_stream(
             _managed.raise_unbound(invocation, _shared.get("claimed"))
             # Persist error, yield RUN_ERROR, return cleanly. No re-raise.
             # Covers both setup failures and loop execution errors.
-            await _run_start._stream_run_failure(
-                store, _shared, startup.recorder, extra_notifier, run_id, exc
-            )
+            child = invocation is not None
+            fail = _run_start._stream_child_failure if child else _run_start._stream_run_failure
+            await fail(store, _shared, startup.recorder, extra_notifier, run_id, exc)
+            error = _run_errors._safe_child_error(exc) if child else _run_errors._safe_error(exc)
             yield RunEvent(
                 type=RunEventType.RUN_ERROR,
                 run_result=RunResult(
                     run_id=run_id,
                     status=RunStatus.ERROR,
-                    error=_run_errors._safe_error(exc),
+                    error=error,
                     error_info=_run_errors._provider_error_info(exc),
                     meta=_run_outcome._stream_error_meta(mcp_meta, exc),
                 ),
                 run_id=run_id,
-                error=_run_errors._safe_error(exc),
+                error=error,
             )
         finally:
             _run_images._release_memory_edges(image_runtime, store, run_id)

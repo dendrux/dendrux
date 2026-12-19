@@ -125,6 +125,23 @@ def _failure_finalize_fields(store: StateStore, exc: Exception) -> dict[str, Any
     }
 
 
+async def _persist_child_failure(
+    store: StateStore, run_id: str, exc: Exception, *, safe_event: bool = False
+) -> bool:
+    """``_persist_run_failure`` for a managed child: its error text is a kind, not ``str(exc)``."""
+    return await _persist_run_failure(
+        store,
+        run_id,
+        None,
+        safe_event=safe_event,
+        payload=_run_errors._child_error_payload(exc),
+        finalize={
+            **_failure_finalize_fields(store, exc),
+            "error": _run_errors._safe_child_error(exc),
+        },
+    )
+
+
 async def _stream_run_failure(
     store: StateStore | None,
     shared: dict[str, Any],
@@ -135,6 +152,30 @@ async def _stream_run_failure(
 ) -> None:
     if store is not None and shared.get("claimed"):
         await _persist_run_failure(store, run_id, exc, safe_event=True)
+    await _stream_failure_hooks(shared, recorder, notifier, run_id, exc)
+
+
+async def _stream_child_failure(
+    store: StateStore | None,
+    shared: dict[str, Any],
+    recorder: LoopRecorder | None,
+    notifier: LoopNotifier | None,
+    run_id: str,
+    exc: Exception,
+) -> None:
+    """``_stream_run_failure`` for a managed child: only a kind is persisted."""
+    if store is not None and shared.get("claimed"):
+        await _persist_child_failure(store, run_id, exc, safe_event=True)
+    await _stream_failure_hooks(shared, recorder, notifier, run_id, exc)
+
+
+async def _stream_failure_hooks(
+    shared: dict[str, Any],
+    recorder: LoopRecorder | None,
+    notifier: LoopNotifier | None,
+    run_id: str,
+    exc: Exception,
+) -> None:
     if not shared.get("existing_run"):
         try:
             await _hooks.record_run_failed(recorder, run_id, exc)
@@ -194,6 +235,7 @@ class _RunLifecycle(ManagedStopLifecycle):
     notifier_started: bool = False
     context_token: Token[DelegationContext | None] | None = None
     failure_write_started: bool = False
+    managed_child: bool = False
 
     def _mark_notifier_started(self) -> None:
         self.notifier_started = True
@@ -234,7 +276,8 @@ class _RunLifecycle(ManagedStopLifecycle):
             return
         _run_observers._attach_run_error_meta(exc, self.run_id, meta)
         if self.owned and self.store is not None and not self.failure_write_started:
-            await _persist_run_failure(self.store, self.run_id, exc)
+            persist = _persist_child_failure if self.managed_child else _persist_run_failure
+            await persist(self.store, self.run_id, exc)
         if self.started:
             await self._fail_sinks(exc, recorder, notifier)
 
