@@ -149,6 +149,7 @@ async def _stream_resume_state(
     stream_results: list[ToolResult] | None,
     results_prepared: bool,
     stream_context: StreamContext,
+    shared: dict[str, Any] | None = None,
 ) -> tuple[Any, _run_contracts._PauseReads, Any, PauseState, bool, list[ToolResult] | None]:
     skill_session = await _skills.continuation(agent, store, run_id)
     stream_context.set_session(skill_session)
@@ -171,6 +172,9 @@ async def _stream_resume_state(
         None,
         streaming=True,
     )
+    # As soon as the record is known: every later setup failure projects as this run's kind.
+    if shared is not None:
+        shared["failures"] = await _run_start.failures_for(store, run_record)
 
     if stream_results is not None:
         _submit.validate_result_names(run_id, pause_state, stream_results)
@@ -218,6 +222,8 @@ async def _stream_resume_claim(
     from dendrux.types import RunResult
 
     if claimed is not None:
+        # Chosen from the checkpoint already in hand, before any fallible rebuild or stop check.
+        shared["failures"] = _run_start.failures_from_header(claimed.loop_state)
         owned, record, reads, rebuilt = await _stream_claimed_state(
             agent, store, run_id, claimed, stream_context
         )
@@ -236,6 +242,7 @@ async def _stream_resume_claim(
         stream_results,
         results_prepared,
         stream_context,
+        shared,
     )
     # 4. Determine expected status and claim
     expected = _resume_expected_status(stream_results, user_input)
@@ -624,7 +631,6 @@ def resume_stream(
                 claim.expected,
             )
             _shared["expected_status"] = expected
-            _shared["failures"] = await _run_start.failures_for(store, run_record)
             progress = _shared["progress"] = _run_contracts._ResumeProgress()
 
             # 5. Prepare (shared helper: history, notifier, frame capability). Lifecycle

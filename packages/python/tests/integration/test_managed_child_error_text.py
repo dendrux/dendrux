@@ -278,3 +278,100 @@ async def test_child_error_text_appears_in_no_span(store: Any) -> None:
         for s in spans
     )
     assert SECRET not in text
+
+
+# ---------------------------------------------------------------------------
+# Setup failures inside a continuation, before the stream's claim helper returns
+# ---------------------------------------------------------------------------
+
+
+def _fail_stop_check(monkeypatch: pytest.MonkeyPatch, *, on: str) -> list[str]:
+    """Make the continuation stop check raise the sentinel once: ``leaf`` on the normal claim,
+    ``adopted`` on an adopted (checkpoint-rebuilt) continuation, ``root`` on the normal claim."""
+    from dendrux.runtime import _run_resume_loop
+
+    original = _run_resume_loop._stop_marked_continuation
+    hits: list[str] = []
+    if on == "rebuild":
+        from dendrux.runtime import _reclaim
+
+        rebuild = _reclaim.rebuild_pause
+
+        async def failing_rebuild(*args: Any, **kwargs: Any) -> Any:
+            if hits:
+                return await rebuild(*args, **kwargs)
+            hits.append("raised")
+            raise SecretError(SECRET)
+
+        monkeypatch.setattr(_reclaim, "rebuild_pause", failing_rebuild)
+        return hits
+
+    async def stop_check(*args: Any, **kwargs: Any) -> Any:
+        adopted = kwargs.get("iteration") is not None
+        if (on == "adopted") == adopted and not hits:
+            hits.append("raised")
+            raise SecretError(SECRET)
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(_run_resume_loop, "_stop_marked_continuation", stop_check)
+    return hits
+
+
+@pytest.mark.parametrize(
+    ("intermediate", "where"),
+    [(False, "leaf"), (True, "adopted"), (True, "rebuild")],
+    ids=["leaf-stop-check", "intermediate-stop-check", "intermediate-rebuild"],
+)
+async def test_child_continuation_setup_failure_text_appears_nowhere(
+    store: Any, engine: Any, monkeypatch: pytest.MonkeyPatch, intermediate: bool, where: str
+) -> None:
+    # The leaf (or the adopting intermediate parent) never reaches its provider: the setup raises.
+    leaf_llm = RecoveryLLM([rec_call("publish", {"text": "d"}, "c1"), LLMResponse(text="ok")])
+    child = reviewer(leaf_llm, tools=[publish], require_approval=["publish"])
+    if intermediate:
+        mid = Agent(
+            name="mid",
+            description="Delegates the review.",
+            prompt="You delegate.",
+            provider=RecoveryLLM(
+                [rec_call("reviewer", {"task": BRIEF}, "m1"), LLMResponse(text="m")]
+            ),
+            subagents=[child],
+        )
+        root = lead(store, RecoveryLLM([rec_call("mid", {"task": BRIEF}, "r1")]), mid)
+    else:
+        root = lead(store, RecoveryLLM([rec_call("reviewer", {"task": BRIEF}, "r1")]), child)
+    paused = await root.run("go", tenant_id=TENANT)
+    assert paused.status == RunStatus.WAITING_APPROVAL
+    hits = _fail_stop_check(monkeypatch, on=where)
+
+    stream = root.resume_stream(paused.run_id, expected_pause_id=paused.pause_id, tenant_id=TENANT)
+    events = [event async for event in stream]
+
+    assert hits == ["raised"]
+    assert SECRET not in repr(events)
+    if not intermediate:  # an adopted parent's setup failure is recorded like a reclaim's
+        assert any(getattr(e.type, "value", e.type) == "run_error" for e in events)
+    dump = await _dump_all_rows(engine)
+    assert [line[:160] for line in dump.splitlines() if SECRET in line] == []
+
+
+async def test_root_continuation_setup_failure_text_is_unchanged(
+    store: Any, engine: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = Agent(
+        name="solo",
+        prompt="p",
+        provider=RecoveryLLM([rec_call("publish", {"text": "d"}, "c1")]),
+        tools=[publish],
+        require_approval=["publish"],
+        state_store=store,
+    )
+    paused = await agent.run("go", tenant_id=TENANT)
+    hits = _fail_stop_check(monkeypatch, on="leaf")
+
+    stream = agent.resume_stream(paused.run_id, expected_pause_id=paused.pause_id, tenant_id=TENANT)
+    events = [event async for event in stream]
+
+    assert hits == ["raised"]
+    assert events[-1].error == SECRET

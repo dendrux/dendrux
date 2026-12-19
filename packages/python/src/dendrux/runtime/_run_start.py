@@ -29,8 +29,8 @@ from dendrux.runtime import (
 )
 from dendrux.runtime._managed import DESCEND_KEY as MANAGED_DESCEND_KEY
 from dendrux.runtime._managed_cancel import (
-    managed_child_header,
     ManagedStopLifecycle,
+    managed_child_header,
 )
 from dendrux.runtime._run_errors import logger
 from dendrux.runtime.context import reset_delegation_context
@@ -161,6 +161,15 @@ ROOT_FAILURES = FailureHandling(_persist_run_failure, _run_errors._safe_error)
 CHILD_FAILURES = FailureHandling(_persist_child_failure, _run_errors._safe_child_error)
 
 
+def failures_from_header(loop_state: dict[str, Any] | None) -> FailureHandling:
+    """Child handling when a loaded checkpoint's managed header names an invocation.
+
+    Reads only what the caller already holds, so it adds no store read.
+    """
+    header = (loop_state or {}).get(_state.MANAGED_HEADER_KEY)
+    return CHILD_FAILURES if isinstance(header, dict) and "invocation" in header else ROOT_FAILURES
+
+
 async def failures_for(store: StateStore, record: RunRecord | None) -> FailureHandling:
     """The failure handling for a continued run: a managed child's, else a root's.
 
@@ -171,7 +180,7 @@ async def failures_for(store: StateStore, record: RunRecord | None) -> FailureHa
         return ROOT_FAILURES
     try:
         child = await managed_child_header(store, record)
-    except Exception:  # noqa: BLE001 - isolation: failure handling must not replace the run's error.
+    except Exception:
         logger.debug("managed child header unreadable for run %s", record.id)
         return CHILD_FAILURES
     return CHILD_FAILURES if child else ROOT_FAILURES
