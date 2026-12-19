@@ -42,7 +42,7 @@ from dendrux.errors import (
 )
 from dendrux.errors import StoreOutcomeUnknown as StoreOutcomeUnknown
 from dendrux.runtime.state import unclaimed_store
-from dendrux.runtime.stores._errors import classify_error, error_chain
+from dendrux.runtime.stores._errors import DbError, classify_error, error_chain
 from dendrux.runtime.tasks import _drain_cleanup
 
 _EXCEPTION_WALK_LIMIT = 1024
@@ -363,6 +363,10 @@ def _statement_too_large(limit: int | None) -> StatementTooLargeError:
     return error
 
 
+#: Postgres session-ending codes outside connection loss (database dropped, idle session timeout).
+_SESSION_ENDED = frozenset({"57P04", "57P05"})
+
+
 def is_transient_db_error(exc: BaseException, *, classify: Any = classify_error) -> bool:
     """True for temporary failures, not proof that COMMIT was unapplied.
 
@@ -371,17 +375,33 @@ def is_transient_db_error(exc: BaseException, *, classify: Any = classify_error)
     """
     if isinstance(exc, PersistenceError):
         return exc.retryable
-    classified = classify(exc)
+    decided = _allow_list_decision(classify(exc))
+    if decided is not None:
+        return decided
+    return _transient_wrapper(exc)
+
+
+def _allow_list_decision(classified: DbError) -> bool | None:
+    """The retry decision the kind or SQLSTATE makes, or None when only the wrapper can.
+
+    A SQLSTATE outside the allow-list is permanent whatever wraps it: SQLAlchemy
+    2.0.59 and 2.1.10 wrap classes such as 28 (authorization) in OperationalError.
+    57P04 and 57P05 end the session; they stay temporary when the driver reports
+    an operational error.
+    """
     if (
         classified.kind in ("statement_too_large", "missing_table", "missing_column")
         or classified.code == "57014"
     ):
         return False
-    return (
-        _transient_wrapper(exc)
-        or classified.kind in ("deadlock_or_serialization", "lock_timeout", "connection_lost")
+    if (
+        classified.kind in ("deadlock_or_serialization", "lock_timeout", "connection_lost")
         or classified.code == "53300"
-    )
+    ):
+        return True
+    if isinstance(classified.code, str) and classified.code not in _SESSION_ENDED:
+        return False
+    return None
 
 
 def _transient_wrapper(exc: BaseException) -> bool:

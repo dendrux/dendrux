@@ -6,6 +6,7 @@ import traceback
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from dendrux.errors import PersistenceError
@@ -102,7 +103,8 @@ async def test_direct_store_write_has_all_refused_backoffs(
 
 
 @pytest.mark.parametrize(
-    "code,backoffs,retryable", [("53300", 3, True), ("57P03", 3, True), ("28P01", 0, False)]
+    "code,backoffs,retryable",
+    [("53300", 3, True), ("57P03", 3, True), ("28P01", 0, False), ("28000", 0, False)],
 )
 async def test_raw_postgres_connect_state(monkeypatch, code, backoffs, retryable, caplog):
     import asyncpg
@@ -145,3 +147,79 @@ async def test_non_driver_failure_does_not_enter_database_retry(monkeypatch, fau
 def test_dns_and_bare_timeouts_are_not_availability():
     for fault in (socket.gaierror(), TimeoutError()):
         assert not durability.is_transient_db_error(fault)
+
+
+#: One SQLSTATE per class that SQLAlchemy 2.0.59 and 2.1.10 wrap in OperationalError,
+#: plus the retryable codes inside those classes. True means a temporary failure;
+#: WRAPPER means only an OperationalError wrapper makes it temporary.
+WRAPPER = "wrapper"
+SQLSTATE_AUDIT = {
+    "08000": True,
+    "08006": True,
+    "27000": False,
+    "28000": False,
+    "28P01": False,
+    "2F000": False,
+    "38000": False,
+    "39000": False,
+    "3B000": False,
+    "40000": False,
+    "40001": True,
+    "40002": False,
+    "40003": False,
+    "40P01": True,
+    "53000": False,
+    "53100": False,
+    "53200": False,
+    "53300": True,
+    "53400": False,
+    "54000": False,
+    "55000": False,
+    "55006": False,
+    "55P03": True,
+    "57000": False,
+    "57014": False,
+    "57P01": True,
+    "57P02": True,
+    "57P03": True,
+    "57P04": WRAPPER,
+    "57P05": WRAPPER,
+    "58000": False,
+    "F0000": False,
+    "HV000": False,
+    "XX000": False,
+    "23505": False,
+    "42601": False,
+}
+
+
+def expected_transient(code, error):
+    expected = SQLSTATE_AUDIT[code]
+    return isinstance(error, OperationalError) if expected == WRAPPER else expected
+
+
+@pytest.mark.parametrize("wrapper", [OperationalError, DBAPIError], ids=["2.1.10", "2.1.9"])
+@pytest.mark.parametrize("code", list(SQLSTATE_AUDIT))
+async def test_sqlstate_decides_retry_whatever_the_wrapper(monkeypatch, caplog, code, wrapper):
+    import asyncpg
+
+    raw = asyncpg.PostgresError.new({"C": code, "M": "PRIVATE_SQLSTATE_SENTINEL"})
+    error = wrapper("SELECT 1", None, raw)
+    transient = expected_transient(code, error)
+    assert durability.is_transient_db_error(error) is transient
+    delay = AsyncMock()
+    monkeypatch.setattr(durability, "_backoff", delay)
+    attempt = AsyncMock(side_effect=error)
+    with pytest.raises(PersistenceError) as caught:
+        await durability.retry_transient_db(attempt, label="write", run_id=generate_ulid())
+    assert caught.value.retryable is transient
+    assert attempt.await_count == (4 if transient else 1)
+    assert delay.await_count == (3 if transient else 0)
+    assert "PRIVATE_SQLSTATE_SENTINEL" not in "".join(traceback.format_exception(caught.value))
+    assert "PRIVATE_SQLSTATE_SENTINEL" not in repr([vars(record) for record in caplog.records])
+
+
+@pytest.mark.parametrize("wrapper", [OperationalError, DBAPIError])
+def test_operational_error_without_a_sqlstate_stays_transient(wrapper):
+    error = wrapper("SELECT 1", None, Exception())
+    assert durability.is_transient_db_error(error) is (wrapper is OperationalError)
