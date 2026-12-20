@@ -140,3 +140,75 @@ async def test_request_just_before_adapter_returns_keeps_reason(boundary):
     assert caught.value.args == ("last moment",)
     assert bus.aborts == 1
     await asyncio.sleep(0)
+
+
+def _cleanup_past_deadline(mode, budget):
+    """An adapter whose cleanup outlives the module deadline, then ends as ``mode`` says."""
+
+    async def adapter(*args):
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError as first:
+            try:
+                await asyncio.sleep(budget * 4)
+            except asyncio.CancelledError:
+                if mode == "original":
+                    raise first from None
+                if mode == "connection":
+                    raise ConnectionError("cleanup") from OSError("socket")
+                if mode == "swallow":
+                    return
+                raise
+            raise
+
+    return AsyncMock(side_effect=adapter)
+
+
+@pytest.mark.parametrize("stale", [False, True], ids=["fresh", "after_handled"])
+@pytest.mark.parametrize("cleanup", ["propagate", "original", "connection", "swallow"])
+async def test_pending_request_with_slow_cleanup_is_delivered(boundary, cleanup, stale):
+    budget = 0.05
+    adapter = _cleanup_past_deadline(cleanup, budget)
+    bus, operation = boundary(
+        adapter, close_timeout_s=budget, send_timeout_s=budget, flush_deadline_s=budget
+    )
+    task = asyncio.current_task()
+    if stale:
+        task.cancel("handled")
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.sleep(0)
+    before = task.cancelling()
+    task.cancel("pending")
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await operation()
+    assert caught.value.args == ("pending",)
+    adapter.assert_not_called()
+    assert bus.aborts == 1
+    assert task.cancelling() == before + 1
+    assert bus.stats().sent == 0
+    assert bus.stats().dropped_failed == (operation == bus.flush)
+
+
+@pytest.mark.parametrize("cleanup", ["propagate", "original", "connection", "swallow"])
+async def test_request_between_batches_with_slow_cleanup_is_delivered(cleanup):
+    budget = 0.05
+    slow = _cleanup_past_deadline(cleanup, budget)
+    calls = []
+
+    async def send(messages):
+        calls.append(messages)
+        if len(calls) == 1:
+            asyncio.current_task().cancel("between")
+            return
+        await slow(messages)
+
+    bus = Bus(max_batch=1, send_timeout_s=budget, flush_deadline_s=1.0)
+    bus.enqueue(["a", "b"])
+    bus.send = send
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await bus.flush()
+    assert caught.value.args == ("between",)
+    assert len(calls) == 1
+    slow.assert_not_called()
+    assert bus.stats().sent == 0
+    assert bus.aborts == 1
