@@ -335,3 +335,89 @@ async def test_scoped_delayed_stream_close_preserves_replacement(store, entry, p
     finally:
         await events.aclose()
         await stream.aclose()
+
+
+async def test_scoped_resume_bind_failure_releases_task_ownership(store, monkeypatch):
+    from dendrux import Agent, tool
+    from dendrux.runtime.tasks import _LIVE_CANCEL_OWNERS
+    from dendrux.types import LLMResponse, ToolCall, ToolResult
+    from tests._helpers.gated_provider import GatedStreamLLM
+
+    @tool(target="client")
+    async def read_data() -> str:
+        return ""
+
+    before = LLMResponse(tool_calls=[ToolCall(name="read_data", params={})])
+    agent = Agent(
+        prompt="test",
+        provider=GatedStreamLLM(before=[before]),
+        state_store=store,
+        tools=[read_data],
+        strict_tenancy=False,
+    )
+    paused = await agent.run("read", tenant_id="owner")
+    pending = await store.get_pause_state(paused.run_id)
+    call_id = pending["pending_tool_calls"][0]["id"]
+    manager = agent._task_manager
+
+    def fail_bind(*args, **kwargs):
+        raise RuntimeError("synthetic ownership bind failure")
+
+    monkeypatch.setattr(manager, "_bind_scoped_cancel", fail_bind)
+    with pytest.raises(RuntimeError, match="synthetic ownership bind failure"):
+        await agent.resume(
+            paused.run_id,
+            tool_results=[ToolResult(name="read_data", call_id=call_id, payload='"done"')],
+            tenant_id="owner",
+        )
+
+    assert paused.run_id not in manager._owned
+    assert paused.run_id not in manager._cancel_registrations
+    assert not any(
+        key[1] == paused.run_id for key in _LIVE_CANCEL_OWNERS.get(asyncio.current_task(), {})
+    )
+
+
+@pytest.mark.parametrize("cascade", [False, True])
+async def test_scoped_cancel_lost_mark_ack_waits_for_confirmed_retry(store, monkeypatch, cascade):
+    from dendrux.errors import PersistenceError
+    from dendrux.runtime import _cancel
+    from dendrux.runtime._scoped_cancel import CancelMark
+    from dendrux.runtime.state import claimed_store
+    from dendrux.runtime.tasks import RunTaskManager
+
+    run_id = generate_ulid()
+    await store.create_run(run_id, "signal", tenant_id="owner")
+    record = await store.get_run(run_id)
+    manager = RunTaskManager()
+    owned = claimed_store(store, run_id, record.claim_epoch)
+    interrupt = manager._stream_interrupt(run_id, owned, "owner")
+    original = store.mark_scoped_cancel_requested
+
+    @wraps(original)
+    async def lose_ack(run_ids, *, tenant_id):
+        marks = await original(run_ids, tenant_id=tenant_id)
+        assert marks == (CancelMark(run_id, record.claim_epoch),)
+        assert await store.is_cancel_requested(run_id)
+        assert not interrupt.is_set()
+        raise PersistenceError()
+
+    async def cancel():
+        return await _cancel.cancel_run(
+            store, run_id, tenant_id="owner", cascade=cascade, max_nodes=1, task_manager=manager
+        )
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(store, "mark_scoped_cancel_requested", lose_ack)
+            with pytest.raises(PersistenceError):
+                await cancel()
+        assert await store.is_cancel_requested(run_id)
+        assert not interrupt.is_set()
+
+        result = await cancel()
+        assert result.status == RunStatus.RUNNING
+        assert result.meta["cancel_requested"]
+        assert interrupt.is_set()
+    finally:
+        manager._release_stream_interrupt(run_id, interrupt)

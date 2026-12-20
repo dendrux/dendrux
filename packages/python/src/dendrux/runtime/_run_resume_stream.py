@@ -756,10 +756,7 @@ def resume_stream(
                             return
 
             # 9. Stream the loop (see run_stream for interrupt + closing notes)
-            interrupt = agent._task_manager._acquire_stream_interrupt(run_id)
-            agent._task_manager._bind_resume_cancel_claim(
-                run_id, store, run_record, interrupt=interrupt
-            )
+            interrupt = agent._task_manager._resume_interrupt(run_id, store, run_record)
             progress._start()
             loop_stream = ctx.resolved_loop.run_stream(
                 **_run_resume_loop._resumed_loop_kwargs(

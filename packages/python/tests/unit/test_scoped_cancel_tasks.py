@@ -397,3 +397,117 @@ async def test_old_batch_cleanup_preserves_new_stream_on_same_task() -> None:
         assert newer.is_set()
     finally:
         manager._release_stream_interrupt(ROOT, newer)
+
+
+@pytest.mark.asyncio
+async def test_scoped_stream_bind_failure_releases_acquired_event(monkeypatch) -> None:
+    from dendrux.runtime.tasks import _LIVE_CANCEL_OWNERS
+
+    manager = RunTaskManager()
+
+    def fail_bind(*args, **kwargs):
+        raise RuntimeError("synthetic stream bind failure")
+
+    monkeypatch.setattr(manager, "_bind_cancel_claim", fail_bind)
+    with pytest.raises(RuntimeError, match="synthetic stream bind failure"):
+        manager._stream_interrupt(ROOT, None, None)
+
+    assert not manager.has_interrupt(ROOT)
+    assert not any(key[1] == ROOT for key in _LIVE_CANCEL_OWNERS.get(asyncio.current_task(), {}))
+
+
+@pytest.mark.asyncio
+async def test_scoped_partial_suffix_defers_for_unmarked_inner_manager() -> None:
+    outer, inner = RunTaskManager(), RunTaskManager()
+    ready, finish = asyncio.Event(), asyncio.Event()
+
+    async def owner() -> None:
+        outer.register_current(ROOT)
+        outer._bind_scoped_cancel(ROOT, tenant_id=None, claim_epoch=1)
+        inner.register_current(CHILD)
+        inner._bind_scoped_cancel(CHILD, tenant_id=None, claim_epoch=1)
+        inner.register_current(FOREIGN)
+        inner._bind_scoped_cancel(FOREIGN, tenant_id=None, claim_epoch=1)
+        ready.set()
+        try:
+            await finish.wait()
+        finally:
+            inner.release_current(FOREIGN)
+            inner.release_current(CHILD)
+            outer.release_current(ROOT)
+
+    task = asyncio.create_task(owner())
+    try:
+        await ready.wait()
+        deliver = capture(inner, None, CHILD)
+        assert deliver is not None
+        deliver(CancelMark(CHILD, 1))
+        assert not task.cancelling()
+    finally:
+        finish.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_scoped_suffix_refuses_ambiguous_reentrant_run() -> None:
+    manager = RunTaskManager()
+    manager.register_current(ROOT)
+    manager._bind_scoped_cancel(ROOT, tenant_id=None, claim_epoch=1)
+    initial = capture(manager, None, ROOT)
+    assert initial is not None
+    manager.register_current(ROOT)
+    manager._bind_scoped_cancel(ROOT, tenant_id=None, claim_epoch=2)
+    try:
+        assert capture(manager, None, ROOT) is None
+        initial(CancelMark(ROOT, 1))
+        task = asyncio.current_task()
+        assert task is not None and not task.cancelling()
+        manager.release_current(ROOT)
+        manager.register_current(CHILD)
+        manager._bind_scoped_cancel(CHILD, tenant_id=None, claim_epoch=1)
+        child = capture(manager, None, CHILD)
+        assert child is not None
+        child(CancelMark(CHILD, 1))
+        assert not task.cancelling()
+    finally:
+        manager.release_current(CHILD)
+        manager.release_current(ROOT)
+
+
+@pytest.mark.asyncio
+async def test_scoped_suffix_extraction_is_bounded_by_confirmed_marks(monkeypatch) -> None:
+    from dendrux.runtime.tasks import _LIVE_CANCEL_OWNERS
+
+    class BoundedStack(dict):
+        def __iter__(self):
+            pytest.fail("suffix extraction copied the live stack")
+
+        def __reversed__(self):
+            yield next(super().__reversed__())
+            pytest.fail("suffix extraction copied the unmarked prefix")
+
+    manager = RunTaskManager()
+    ready, finish = asyncio.Event(), asyncio.Event()
+
+    async def owner():
+        for run_id in (ROOT, CHILD):
+            manager.register_current(run_id)
+            manager._bind_scoped_cancel(run_id, tenant_id=None, claim_epoch=1)
+        ready.set()
+        try:
+            await finish.wait()
+        finally:
+            manager.release_current(CHILD)
+            manager.release_current(ROOT)
+
+    task = asyncio.create_task(owner())
+    try:
+        await ready.wait()
+        monkeypatch.setitem(_LIVE_CANCEL_OWNERS, task, BoundedStack(_LIVE_CANCEL_OWNERS[task]))
+        deliver = capture(manager, None, CHILD)
+        assert deliver is not None
+        deliver(CancelMark(CHILD, 1))
+        assert task.cancelling() == 1
+    finally:
+        finish.set()
+        await asyncio.gather(task, return_exceptions=True)

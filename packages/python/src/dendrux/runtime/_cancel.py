@@ -44,8 +44,9 @@ async def cancel_run(
     managed subtree (``cascade`` adds legacy edges) and managed children are refused.
     Each run gets the durable request first, then a status CAS over pause statuses only,
     with its terminal event written atomically; a RUNNING row is never finalized here.
-    ``signal`` interrupts same-process work for a run id: after a frontier is marked,
-    when a run's CAS fails, and for every requested run once the call ends, success or not.
+    ``task_manager`` supplies claim-checked local signals on the scoped route and the
+    run-ID callback on the legacy route. Without a manager, ``signal`` is a legacy-only
+    callback for marked frontiers and requested runs, including when cancellation fails.
     """
     scoped = scoped_cancel_store(store, run_id=run_id)
     if scoped is None:

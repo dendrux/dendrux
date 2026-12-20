@@ -1173,9 +1173,9 @@ STORE_CAPABILITY = Code(
 CANCEL_SIGNAL_DEFERRED = Code(
     "cancel_signal_deferred",
     logging.DEBUG,
-    "store",
+    "runtime",
     _BASE_FIELDS,
-    "The local cancellation signal was deferred because task ownership was shared or unverified.",
+    "A matched cancellation request could not safely interrupt its batch task.",
     "The owner observes the durable cancellation request at its next checkpoint.",
 )
 SCOPED_CANCEL_LEGACY = Code(

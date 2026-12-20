@@ -254,9 +254,8 @@ async def _resume_core(
         ctx_token = None
         mcp_meta: dict[str, Any] = {}
         progress = _run_contracts._ResumeProgress()
-        agent._task_manager.register_current(run_id)
-        agent._task_manager._bind_resume_cancel_claim(run_id, state_store, run_record)
         try:
+            agent._task_manager._register_resume_claim(run_id, state_store, run_record)
             stopped = await _run_resume_loop._stop_marked_continuation(
                 state_store,
                 run_id,

@@ -616,10 +616,7 @@ def run_stream(
             # an in-flight provider stream owned by this process; the closing
             # wrapper guarantees the loop generator is finalized in this task
             # when the consumer abandons the stream.
-            interrupt = agent._task_manager._acquire_stream_interrupt(run_id)
-            agent._task_manager._bind_cancel_claim(
-                run_id, store, tenant_id=eff_tenant, interrupt=interrupt
-            )
+            interrupt = agent._task_manager._stream_interrupt(run_id, store, eff_tenant)
             loop_stream = resolved_loop.run_stream(
                 agent=agent,
                 provider=provider,

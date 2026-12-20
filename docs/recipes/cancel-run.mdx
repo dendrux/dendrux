@@ -136,7 +136,7 @@ The returned `RunResult` is a receipt: `status` is still `running` and `meta["ca
 
 ### Batch `run()` on this `Agent` instance
 
-Since 0.3.0 a batch `run()` is interruptible too. If `agent.run(...)` is executing in this process and you call `cancel_run(run_id)` on the same `Agent` object, the in-flight model call or tool is cancelled and `run()` **returns** a result instead of raising:
+A batch `run()` executing in this process can be interrupted by `cancel_run(run_id)` on the same `Agent` object. With a built-in SQL store, an immediate interrupt requires a confirmed durable mark for the current claim and for each active inner run sharing the task. If any inner run is unmarked or its ownership is uncertain, the durable request takes effect at the next checkpoint. That may mean waiting for an inline tool or child run to return. When the model call or tool is interrupted, `run()` **returns** a cancellation result:
 
 [//]: # "docs-test: skip - placeholder: `...` stands for your other arguments"
 

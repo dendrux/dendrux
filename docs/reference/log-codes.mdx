@@ -191,6 +191,7 @@ Missing or invalid codes remain unset. Category and HTTP status remain independe
 | --- | --- | --- | --- | --- |
 | `cancel_persist_failed` | ERROR | `code`, `kind`, `run_id`, `tenant_id` | Cancellation cannot be persisted. | Retry cancellation after restoring the store. |
 | `cancel_requested` | WARNING | `code`, `kind`, `run_id`, `tenant_id` | A stale run has a durable cancellation request. | No action unless cancellation is unexpected. |
+| `cancel_signal_deferred` | DEBUG | `code`, `kind`, `run_id`, `tenant_id` | A matched cancellation request could not safely interrupt its batch task. | The owner observes the durable cancellation request at its next checkpoint. |
 | `cascade_child_skipped` | WARNING | `code`, `kind`, `run_id`, `tenant_id` | Cancellation skips a child whose managed header is malformed. | Repair the child's managed state and repeat cancellation from the root. |
 | `cascade_truncated` | WARNING | `code`, `count`, `kind`, `limit`, `run_id`, `tenant_id` | Cancellation discovers more descendants than the subtree traversal bound. | Inspect the bounded subtree and cancel remaining subtrees or raise the bound. |
 | `database_url_env_ignored` | WARNING | `code`, `kind`, `run_id`, `tenant_id` | An Agent without persistence ignores DENDRUX_DATABASE_URL. | Pass state_store or database_url explicitly to persist Agent runs. |
@@ -218,7 +219,6 @@ Missing or invalid codes remain unset. Category and HTTP status remain independe
 
 | Code | Level | Fields | Fires when | Do |
 | --- | --- | --- | --- | --- |
-| `cancel_signal_deferred` | DEBUG | `code`, `kind`, `run_id`, `tenant_id` | The local cancellation signal was deferred because task ownership was shared or unverified. | The owner observes the durable cancellation request at its next checkpoint. |
 | `db_cancel_converted` | WARNING | `code`, `kind`, `run_id`, `tenant_id` | A database driver replaces a cancellation requested during the current operation. | Cancellation continues; session cleanup owns rollback and close. |
 | `db_close_abandoned` | WARNING | `code`, `kind`, `run_id`, `tenant_id`, `timeout_s` | A database close is still running a bounded time after its caller was cancelled. | Inspect the database driver; the close keeps running in the background. |
 | `follow_capacity` | WARNING | `code`, `kind`, `limit`, `run_id`, `tenant_id` | The process follower cap is reached. | Reduce followers or raise the configured cap. |

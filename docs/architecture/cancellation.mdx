@@ -143,7 +143,9 @@ The contract:
 - Another `Agent` instance, or another process, only sets the durable flag. It does not interrupt this run.
 - Usage for the abandoned call is not recorded (providers report tokens only at the end).
 
-`cancel_run` with `cascade=True` cancels delegated children too; if a child is running in this process, it is interrupted the same way.
+`cancel_run` with `cascade=True` requests cancellation of delegated children too. With a built-in SQL store, Dendrux can interrupt a group of nested batch runs on a shared task when every run from the requested frame through the innermost frame has a confirmed durable mark for its current claim. The `Agent` that owns the outermost interrupted frame consumes the interrupt there, so enclosing runs outside the group can continue.
+
+If an inner run is unmarked or its ownership is uncertain, the durable request takes effect when the requested run reaches its next checkpoint. That checkpoint may come only after the inline tool or child returns. Stream interruption uses the exact registered event. Advance and close a provider stream from the same consuming task.
 
 ## `task.cancel()` versus `cancel_run`
 
