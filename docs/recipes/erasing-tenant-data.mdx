@@ -1,11 +1,11 @@
 ---
 title: Erasing a tenant's data
-description: A manual recipe for deleting everything Dendrux stored for one tenant (runs, events, traces, tool payloads, images), until a built-in erasure API ships in 0.6.
+description: A manual recipe for deleting everything Dendrux stored for one tenant (runs, events, traces, tool payloads, images), until a built-in erasure API ships.
 ---
 
 # Erasing a tenant's data
 
-When a customer leaves or asks for deletion, you need to remove what Dendrux stored for that tenant. Dendrux 0.5 has no erasure API; one is the first priority for 0.6. This recipe does it by hand with a few statements. It assumes you stamp each run with `tenant_id=` (see [Multi-tenancy](/docs/architecture/multi-tenancy)); untenanted runs cannot be erased by tenant.
+When a customer leaves or asks for deletion, you need to remove what Dendrux stored for that tenant. Dendrux 0.8 has no erasure API; this recipe does it by hand with a few statements. It assumes you stamp each run with `tenant_id=` (see [Multi-tenancy](/docs/architecture/multi-tenancy)); untenanted runs cannot be erased by tenant.
 
 > **Rehearse first.** Run the recipe on a copy of your database. Erasure is permanent, and Dendrux's tables are append-only on purpose, so this is a deliberate exception that you run yourself.
 
@@ -20,27 +20,47 @@ When a customer leaves or asks for deletion, you need to remove what Dendrux sto
 
 Things Dendrux cannot reach: your own tables (`dendrux_run_id` links, chat messages), logs, traces exported through a notifier or OpenTelemetry, analytics, and database backups. Cover those in your own process.
 
-On Postgres the foreign keys are `ON DELETE CASCADE`, so deleting the run rows removes the child rows. SQLite does not enforce foreign keys by default, so delete the child tables yourself (shown below). Delegated child runs carry the parent's tenant, so they are removed with the rest. A retry or child pointing at a deleted run keeps its row with the link set to `NULL`.
+On Postgres the foreign keys are `ON DELETE CASCADE`, so deleting the run rows removes the child rows. SQLite does not enforce foreign keys by default, so delete the child tables yourself (shown below). Delegated child runs carry the parent's tenant, so they are removed with the rest. On Postgres, a retry or child pointing at a deleted run keeps its row with the link set to `NULL`.
 
 ## Steps
 
 ### 1. Stop new work and cancel what is running
 
-Block the tenant at your own edge first. Then cancel anything still active so no run writes while you delete:
+Block the tenant at your own edge first so no new runs are admitted, then cancel anything still active so no run writes while you delete. Cancel managed work through its root run: direct control of a managed child is refused (`ManagedChildControlError`), and a root cancels its descendants (managed always; legacy with `cascade=True`). `list_runs` returns at most 1,000 runs per page and `offset` is capped at 10,000, so read active runs in bounded pages, cancel each root once, and stop before deleting if anything is still active or a cascade is truncated:
 
 [//]: # "docs-test: skip - fragment: relies on `store`, defined by setup shown elsewhere"
 
 ```python
+import asyncio
+
 from dendrux.store import RunStore
 
 active = ["running", "pending", "paused", "waiting_client_tool",
           "waiting_human_input", "waiting_approval"]
-page = await store.list_runs(tenant_id="acme", status=active, limit=1000)
-for run in page:
-    await agent.cancel_run(run.run_id, tenant_id="acme")
+for _ in range(10):   # bounded wait for cooperative cancellation
+    roots: set[str] = set()
+    for offset in range(0, 10_001, 1000):
+        page = await store.list_runs(tenant_id="acme", status=active,
+                                     limit=1000, offset=offset)
+        roots.update(run.run_id for run in page if run.parent_run_id is None)
+        if len(page) < 1000:
+            break
+    if not roots:
+        break
+    for root_id in roots:
+        result = await agent.cancel_run(root_id, tenant_id="acme", cascade=True)
+        if result.meta.get("cascade_truncated"):
+            raise RuntimeError(f"cancel traversal truncated for {root_id}; stop before deleting")
+    await asyncio.sleep(1)
+
+remaining = await store.list_runs(tenant_id="acme", status=active, limit=1)
+if remaining:
+    raise RuntimeError("tenant still has active runs; stop before deleting")
 ```
 
-Wait until `list_runs(..., status=active)` returns nothing.
+Each pass reads at most 11 pages (offsets 0 to 10,000), cancels each root once (children are reached by the root cascade, not by direct calls), and sleeps between passes. The final scoped check stops the recipe before deletion if any active run remains after the retry bound. If the result reports truncation, stop too: a descendant was not reached.
+
+An active child under a terminal root may remain after the active-root pass; the final scoped check catches it and stops before deletion. Resolve its verified authorized root with a bounded scoped ancestry walk (`store.get_run(run_id, tenant_id="acme")` exposes `parent_run_id`), cancel that root in the tenant, and retry this step before deleting. Never cancel the child id directly. If the result reports truncation, resolve the unreached branch's authorized root the same way before retrying.
 
 ### 2. Purge the tenant's images
 
@@ -94,22 +114,14 @@ DELETE FROM agent_runs       WHERE tenant_id = 'acme';
 
 ### 4. Remove leftover image rows
 
-After the runs are gone nothing references the tenant's blob rows, so collect them:
-
-[//]: # "docs-test: skip - fragment: relies on `agent`, defined by setup shown elsewhere"
-
-```python
-await agent.blobs.collect_garbage(older_than=timedelta(hours=1), limit=1000)
-```
-
-Then check for anything left, and remove purged tombstones if your policy needs the hashes gone too:
+After the runs are gone nothing references the tenant's blob rows. Keep cleanup scoped to `t:acme`: do not call `agent.blobs.collect_garbage(...)` as part of a tenant-only erasure, because garbage collection scans every tenant and can delete eligible unreferenced blobs that belong to other tenants. Check for anything left, and remove purged tombstones if your policy needs the hashes gone too:
 
 ```sql
 SELECT count(*) FROM dendrux_blobs WHERE tenant_scope = 't:acme';
 DELETE FROM dendrux_blobs WHERE tenant_scope = 't:acme' AND state = 'purged';
 ```
 
-A purged tombstone keeps only the hash, size and the reason you gave. Deleting it means the same image could be uploaded again later, so keep tombstones if you need to block that.
+A purged tombstone keeps only metadata — tenant scope, hash, size, media type, dimensions, timestamps and the reason you gave — never the bytes. Deleting it means the same image could be uploaded again later, so keep tombstones if you need to block that.
 
 ### 5. Verify
 

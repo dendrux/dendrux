@@ -25,9 +25,19 @@ connect, refresh, step-up, sign-out) is in
 [//]: # "docs-test: skip - fragment: relies on `PostgresOAuthStore`, defined by setup shown elsewhere"
 
 ```python
+from dendrux import Agent
+from dendrux.llm.anthropic import AnthropicProvider
 from dendrux.mcp import MCPOAuth, MCPOAuthClient, MCPRuntime, MCPSource
+from pydantic import BaseModel
 
 CALLBACK_URL = "https://app.example.com/oauth/callback"
+PROMPT = "You are a helpful assistant. Use the Linear tools to answer the user's question."
+provider = AnthropicProvider(model="claude-haiku-4-5")
+
+
+class Question(BaseModel):
+    text: str
+
 
 oauth = MCPOAuth(
     store=PostgresOAuthStore(pool, encryptor),   # your MCPOAuthStore, below

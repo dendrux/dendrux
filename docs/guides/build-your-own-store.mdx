@@ -261,7 +261,7 @@ These are `async` and receive the session of the transaction the base opened. Th
 
 | Hook and signature | What it must do |
 |---|---|
-| `classify_db_error(self, exc: BaseException) -> DbError` | Turn a driver error into `DbError(kind, constraint, code)`. `kind` is `unique_violation`, `deadlock_or_serialization`, `lock_timeout`, `connection_lost`, `statement_too_large` or `other`; `constraint` is the violated constraint name when the driver gives it; `code` is a stable code. Never keep driver text. An unknown constraint must not be taken for the one the base is looking for |
+| `classify_db_error(self, exc: BaseException) -> DbError` | Turn a driver error into `DbError(kind, constraint, code)`. `kind` is `unique_violation`, `deadlock_or_serialization`, `lock_timeout`, `connection_lost`, `statement_too_large`, `missing_table`, `missing_column` or `other`; `constraint` is the violated constraint name when the driver gives it; `code` is a stable code. Never keep driver text. An unknown constraint must not be taken for the one the base is looking for |
 | `json_conversion_error(self, exc: BaseException) -> bool` | True when `exc` is the database refusing to convert stored JSON text while reading a pause summary (PostgreSQL answers `22P02` or `22P05`). The default is `False` |
 
 ### Optional
@@ -299,6 +299,9 @@ class MyStore(SQLStateStore):
 | `atomic_completion` | A tool's intent, its result, and a run's end publish all-or-nothing |
 | `recovery` | Leases, marking, reclaim, paged cancel, and `get_replayed_tool_calls` (the recovery declaration is refused at Agent construction without it) |
 | `managed_subagents` | Atomic child binding for subagent workflows, the cancel-frontier reads, the root run cap, and a child's loop marker kept unchanged. Requires the five capabilities above |
+| `managed_fanout` | Bind two to 32 managed children in one call: `bind_managed_children`, `get_managed_children` with `tenant_id=`. Requires `managed_subagents` |
+| `waiting_filter` | Report `waiting_for` and exclude runs that only wait on subagents: `list_runs` and `count_runs` accept `include_waiting=`, and `get_waiting_for(run_id, *, tenant_id)` returns the label |
+| `scoped_cancel` | Tenant-scoped cancellation: `get_cancel_run`, `get_scoped_cancel_children_page`, `mark_scoped_cancel_requested`, `settle_scoped_cancel_pause` and `get_scoped_cancel_result`, each taking a required keyword-only `tenant_id`. The built-in stores declare it; `SQLStateStore` leaves it off |
 | `deployment` | `single_process` (one process), `single_host` (several processes sharing one file) or `multi_server` (any number of processes and hosts) |
 
 The base class declares everything it implements. You set `deployment`. A store without a `deployment` cannot be certified. Live updates are not a capability: they are an optional argument of the store, covered in the next section.
@@ -431,7 +434,7 @@ def dendrux_fault_injector():
 
 `SqlClock` and `SqlFaultInjector` work on any SQLAlchemy engine, so a `SQLStateStore` subclass gets both without writing them. If your clock instead moves the store's time source forward (so stored timestamps stay as they are), give it a `now()` method returning the store's current time: the kit computes lease cutoffs from it. A clock that ages stored timestamps needs no `now()`.
 
-A fault injector has `arm(store, point, kind=, after=, sticky=)`, `fired(store)` and `disarm(store)`. `fired` must count the cuts that really happened: the kit asserts that every cut it asked for fired, so an injector that does nothing fails certification. To inject lost connections the kit asks the injector which forms of disconnect exist for your store, through an optional `disconnect_forms(store)` method (the default is `("invalidated",)`). An injector that returns an empty list leaves the claim contracts untested, and the store is NOT CERTIFIED for what they guard.
+A fault injector has `arm(store, point, kind=, after=, sticky=, form=)`, `fired(store)` and `disarm(store)`. `form` picks how an error-kind fault looks like a lost connection. `fired` must count the cuts that really happened: the kit asserts that every cut it asked for fired, so an injector that does nothing fails certification. To inject lost connections the kit asks the injector which forms of disconnect exist for your store, through an optional `disconnect_forms(store)` method (the default is `("invalidated",)`). An injector that returns an empty list leaves the claim contracts untested, and the store is NOT CERTIFIED for what they guard.
 
 The tests create their schema from the models, so your factory must too. Make sure the schema starts at format 2 (a fresh `create_all` does). A factory whose runs come out at format 1 while the store declares the four format-2 capabilities cannot be certified: every format-2 contract would skip, and the kit says so rather than passing. Schema migrations are tested separately.
 
@@ -483,37 +486,40 @@ At the end of the session the kit prints a summary per store. This is what a sto
 
 ```text
 =================== dendrux store kit: certification summary ===================
-MiniStore (deployment=single_host, capabilities=fenced_writes,retry_ids,checkpointing,atomic_completion,recovery)
-  declaration        3 passed
-  basic              34 passed
+MiniStore (deployment=single_host, capabilities=fenced_writes,retry_ids,checkpointing,atomic_completion,recovery,managed_subagents,managed_fanout)
+  declaration        5 passed
+  basic              83 passed
   agent_flows        9 passed
   fenced_writes      22 passed
   retry_ids          13 passed, 1 skipped
   checkpointing      12 passed
   atomic_completion  11 passed
-  recovery           13 passed
+  recovery           21 passed
+  managed_subagents  67 passed
+  scoped_cancel      10 skipped
   concurrency        16 passed
   crash_recovery     54 passed, 16 skipped
   live_updates       7 passed
   unverified: save_usage retry identity: usage rows cannot be read through the protocol, so a duplicate row is not detected
-  CERTIFIED with caveats: declaration, basic, agent_flows, fenced_writes, retry_ids, checkpointing, atomic_completion, recovery, concurrency, crash_recovery, live_updates (caveats: unverified: save_usage retry identity: usage rows cannot be read through the protocol, so a duplicate row is not detected)
+  CERTIFIED with caveats: declaration, basic, agent_flows, fenced_writes, retry_ids, checkpointing, atomic_completion, recovery, managed_subagents, concurrency, crash_recovery, live_updates (caveats: unverified: save_usage retry identity: usage rows cannot be read through the protocol, so a duplicate row is not detected)
 ```
 
-The numbers change as contracts are added; the shape does not. The skipped `crash_recovery` contracts are the disconnect forms SQLite does not have, and the skipped `retry_ids` contract is the one for a `save_usage` identity the protocol cannot read back.
+The numbers change as contracts are added; the shape does not. The skipped `crash_recovery` contracts are the disconnect forms SQLite does not have, and the skipped `retry_ids` contract is the one for a `save_usage` identity the protocol cannot read back. The skipped `scoped_cancel` contracts are for a capability `MiniStore` does not declare.
 
 ## What each group checks
 
 | Group | Checks |
 |---|---|
 | declaration | `deployment` is declared and valid; each declared capability has the methods it needs and its fixtures |
-| basic | Create, read, finalize, cancel, pause, claim, notes and the note cap, tenant scoping, listing and filters, delegation reads, sweeps, exact round trips of Unicode and large values. Protocol calls only: the kit never reads your tables |
+| basic | Create, read, finalize, cancel, pause, claim, notes and the note cap, tenant scoping, listing and filters, waiting labels (`waiting_filter`), delegation reads, sweeps, exact round trips of Unicode and large values. Protocol calls only: the kit never reads your tables |
 | agent_flows | A real `Agent` against your store: a run, a server tool, a client-tool pause and resume, approval, cancel, stream, and resume after a restart |
 | fenced_writes | Every writer refuses a stale claim epoch and leaves no trace |
 | retry_ids | The same identity twice stores once; different content or another identity at the same position is a `write_conflict` |
 | checkpointing | Seeds, rewrites, conversation pages, size bounds, trace links, a submission consumed exactly once |
 | atomic_completion | A tool's intent, result, observation and event publish together; a run's end and its evidence publish together; a stale or lost write publishes nothing |
 | recovery | Lease marking, reclaim under a new epoch, the old owner fenced, partial sweeps by cursor, replayed tool calls listed (`get_replayed_tool_calls`: in order, bounded with a truncation flag, scoped to the tenant), everything surviving a reopen. Since 0.7: `reclaim_run` refuses a running `single_call` run and changes nothing; `mark_lease_expired` finalizes a started stale `single_call` run as `error`/`stale_running` in both modes, fenced, and returns it once in `finalised` |
-| managed_subagents | Since 0.7: `bind_managed_child` binds once and replays idempotently, keeps the child's loop marker unchanged and enforces the root's saved `max_managed_runs` cap atomically; the cancel reads return bounded, tenant-scoped pages with each child's raw header and report the root's stop state, failing closed for a missing run |
+| managed_subagents | Since 0.7: `bind_managed_child` binds once and replays idempotently, keeps the child's loop marker unchanged and enforces the root's saved `max_managed_runs` cap atomically; the cancel reads return bounded, tenant-scoped pages with each child's raw header and report the root's stop state, failing closed for a missing run. Since 0.8: `bind_managed_children` binds a fan-out of 2 to 32 children as one atomic batch under the root's cap, and `get_managed_children` returns a tenant-scoped, ordered, bounded status projection |
+| scoped_cancel | Tenant-scoped cancellation: `get_cancel_run`, paged child reads that keep raw headers, `mark_scoped_cancel_requested` reports the real claim epoch and touches only the tenant's runs, `settle_scoped_cancel_pause` settles once and keeps the stored answer and undelivered notes, `get_scoped_cancel_result` preserves recovery data; invalid or unscoped tenants and oversized frontiers are refused |
 | concurrency | Two live instances, many callers: exactly one winner for claims, finalizes and idempotent creates; gapless event sequences; the note cap never exceeded; blob races |
 | crash_recovery | With the fault injector: a failed or cancelled write at each point is repeated safely by its identity; atomic operations are all-or-nothing; claims after a lost commit acknowledgement raise `StoreOutcomeUnknown`; an interrupted sweep is finished by the next one |
 | live_updates | With `dendrux_live_store_factory`: a created run, a saved event and a status-only change are each announced, with exactly their run id, after a second connection can see them; a write proved not to have applied announces nothing; a write whose COMMIT was issued (a lost acknowledgement, an error or a cancellation after it) is announced at the next flush while the failing call itself returns without waiting |
