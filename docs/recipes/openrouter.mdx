@@ -137,12 +137,12 @@ Both stream and non-stream paths are covered — cost rides the final SSE chunk 
 [//]: # "docs-test: skip - fragment: relies on `agent`, defined by setup shown elsewhere"
 
 ```python
-resp = await agent.run("Summarize this thread.")
+resp = await agent.run("Summarize this thread.", tenant_id=tenant)
 print(resp.usage.cost_usd)                    # e.g. 0.000123  (USD)
 print(resp.usage.cache_creation_input_tokens) # tokens written to cache
 
 # Run-level total, aggregated across every iteration:
-run = await store.get_run(resp.run_id)
+run = await store.get_run(resp.run_id, tenant_id=tenant)
 print(run.total_cost_usd)
 ```
 
@@ -196,7 +196,7 @@ These are **separate** response data: `reasoning_tokens` counts internal reasoni
 [//]: # "docs-test: skip - fragment: relies on `store`, defined by setup shown elsewhere"
 
 ```python
-call = (await store.get_llm_calls(run_id, limit=1000))[-1]  # the last call of a short run
+call = (await store.get_llm_calls(run_id, limit=1000, tenant_id=tenant))[-1]  # the last call of a short run
 call.reasoning_tokens   # e.g. 773  — reasoning happened
 call.reasoning          # None      — but no reasoning text was exposed
 ```
