@@ -453,19 +453,9 @@ class RunTaskManager:
         received the ``CancelledError`` swallowed it); its cancel request is
         withdrawn so it cannot leak into the caller's later awaits.
         """
-        current = asyncio.current_task()
-        if current is not None:
-            self._forget_cancel_owner(current, run_id)
-        task = _forget_current(self._owned, run_id)
+        task = self._release_batch_registration(run_id)
         if task is None:
             return
-        registration = self._cancel_registrations.get(run_id)
-        if (
-            registration is not None
-            and registration.interrupt is None
-            and registration.owner() is task
-        ):
-            self._cancel_registrations.pop(run_id, None)
         # A newer claim may already own this run. Pending cancellation still
         # belongs to the old task and must be withdrawn from that task only.
         pending = self._pending.get(task)
@@ -475,6 +465,22 @@ class RunTaskManager:
                 del self._pending[task]
                 if task.cancelling():
                     task.uncancel()
+
+    def _release_batch_registration(self, run_id: str) -> asyncio.Task[Any] | None:
+        current = asyncio.current_task()
+        if current is not None:
+            self._forget_cancel_owner(current, run_id)
+        task = _forget_current(self._owned, run_id)
+        if task is None:
+            return None
+        registration = self._cancel_registrations.get(run_id)
+        if (
+            registration is not None
+            and registration.interrupt is None
+            and registration.owner() is task
+        ):
+            self._cancel_registrations.pop(run_id, None)
+        return task
 
     def register_interrupt(self, run_id: str) -> asyncio.Event:
         """Return the interrupt signal for a streamed run, creating it if needed.

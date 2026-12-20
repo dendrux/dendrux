@@ -362,6 +362,10 @@ class _RunLifecycle(ManagedStopLifecycle):
             self.registered = True
         return self.store
 
+    def _bind_registered_cancel_claim(self, tenant_id: str | None) -> None:
+        if self.registered and self.manager is not None:
+            self.manager._bind_cancel_claim(self.run_id, self.store, tenant_id=tenant_id)
+
     async def _finish(
         self, recorder: LoopRecorder | None, notifier: LoopNotifier | None, result: RunResult
     ) -> None:
@@ -503,8 +507,7 @@ async def _start_new_run(
     *,
     before_event: Callable[[], None] | None = None,
 ) -> tuple[Any, LoopNotifier | None]:
-    if lifecycle.registered and lifecycle.manager is not None:
-        lifecycle.manager._bind_cancel_claim(lifecycle.run_id, lifecycle.store, tenant_id=tenant_id)
+    lifecycle._bind_registered_cancel_claim(tenant_id)
     if lifecycle.store is not None:
         lifecycle.recorder = _runtime_recorder(
             lifecycle.store, agent, provider, lifecycle.run_id, tenant_id, seeds, guardrails
