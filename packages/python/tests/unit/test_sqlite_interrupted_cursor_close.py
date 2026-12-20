@@ -298,9 +298,11 @@ async def test_interrupted_close_runs_before_finalize_and_physical_close(
     loop = asyncio.get_running_loop()
     fetchall = aiosqlite.Cursor.fetchall
     paused: list[int] = []
+    workers: list[threading.Thread] = []
     holder = None
 
     def hold() -> None:
+        workers.append(threading.current_thread())
         loop.call_soon_threadsafe(busy.set)
         release.wait(timeout=5)
 
@@ -338,6 +340,13 @@ async def test_interrupted_close_runs_before_finalize_and_physical_close(
             if ("close", 0) in _ORDER:
                 break
             await asyncio.sleep(0.02)
+        # ("close", 0) is recorded before the real close and before the loop sees the
+        # worker's callbacks; teardown must not start until the worker has exited and
+        # the loop has run what it posted, or the orphaned close task is cancelled at
+        # the wrong await and hangs.
+        await asyncio.to_thread(workers[0].join, 2)
+        assert not workers[0].is_alive()
+        await asyncio.sleep(0.05)
         kinds = [kind for kind, _ in _ORDER]
         assert _ORDER[0] == ("cursor_close", paused[0]), _ORDER
         assert kinds.index("rollback") < kinds.index("close"), _ORDER
