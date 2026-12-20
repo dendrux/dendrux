@@ -7,7 +7,7 @@ description: Emit GenAI-semconv spans for Dendrux runs onto your existing OpenTe
 
 Dendrux ships an `OpenTelemetryNotifier` that emits a small, GenAI-semconv span tree (`invoke_agent` → `chat` → `execute_tool`) onto the host application's existing OTel `TracerProvider`. The host's spans, the host's exporter, the host's backend. Dendrux just plugs into whatever's already wired up.
 
-In 0.6, persisted trace links keep a run in one trace across pause, resume, submit and reclaim, including across processes. Native metrics and log export remain application-owned.
+Persisted trace links keep a run in one trace across pause, resume, submit and reclaim, including across processes (since 0.6). Native metrics and log export remain application-owned.
 
 ## Status
 
@@ -188,7 +188,7 @@ Span lookup is keyed by `run_id` (and `(run_id, tool_call.id)` for tool spans). 
 
 ## Worked end-to-end example
 
-`examples/21_otel_complete_cycle.py` runs a 7-stage tour exercising every notifier hook (streaming tools, deny, approval pause/resume, sync rejection, client-tool resume, budget cap, PII guardrails) and prints a per-stage Rich tree of every span emitted, plus a final invariants check:
+`packages/python/examples/21_otel_complete_cycle.py` runs a 7-stage tour exercising every notifier hook (streaming tools, deny, approval pause/resume, sync rejection, client-tool resume, budget cap, PII guardrails) and prints a per-stage Rich tree of every span emitted, plus a final invariants check:
 
 ```text
 total spans                          37

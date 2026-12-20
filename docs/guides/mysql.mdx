@@ -19,7 +19,7 @@ The extra installs the `asyncmy` driver and `cryptography`. MySQL 8.4 logs users
 
 The URL form is `mysql+asyncmy://user:password@host:3306/database`. `mysql://`, `mysql+aiomysql://` and the `mariadb` spellings (`mariadb://`, `mariadb+asyncmy://`) are accepted and use `asyncmy`. The connected server decides whether it is MySQL or MariaDB. An engine you create yourself with a `mariadb+asyncmy://` URL works with `MySQLStateStore(engine)`, `store_for_engine(engine)` and `RunStore.from_engine(engine)` as well as one with a `mysql+asyncmy://` URL.
 
-If `asyncmy` is missing, or `cryptography` is missing when the server asks for a `caching_sha2_password` login, building the store raises an `ImportError` that names `dendrux[mysql]`.
+If `asyncmy` is missing, or `cryptography` is missing when the server asks for a `caching_sha2_password` login, `Agent(database_url=...)` and `MySQLStateStore.from_url(...)` raise an `ImportError` that names `dendrux[mysql]`. `RunStore.from_database_url(...)` and an engine you create yourself surface SQLAlchemy's or the driver's own error instead, without that hint; install `dendrux[mysql]` first.
 
 For a database URL, Dendrux creates the engine and sets what it needs. You pass no extra options. The examples use the OpenAI provider, so they also need `pip install "dendrux[openai]"` and an `OPENAI_API_KEY`; any provider works the same way.
 
@@ -95,7 +95,7 @@ dendrux db check
 `dendrux db migrate` builds the schema in 37 resumable steps. If a step fails or the process stops, run it again: it continues where it stopped and refuses anything it does not recognise. **A fresh MySQL or MariaDB database is already at storage format 2**: after `migrate`, `dendrux db status` shows `storage_format=2 activate_step=done`, and there is no activation step. Then `dendrux db status` works as described in [Database CLI](/docs/reference/cli).
 
 - **Forward-only.** MySQL cannot roll DDL back with a transaction, so there is no downgrade. Take a backup before every migration or activation.
-- **One at a time.** Maintenance commands (`migrate`, `activate`, `dedupe`) hold a named server lock (`GET_LOCK`) for the whole database, on a dedicated connection. A second one waits, then gives up. Individual DDL statements wait at most five seconds for a table lock.
+- **One at a time.** Maintenance commands (`migrate`, `activate`, `dedupe`) hold a named server lock (`GET_LOCK`) for the whole database, on a dedicated connection. A second one gives up immediately with an error to retry when the first finishes. Individual DDL statements wait at most five seconds for a table lock.
 - **No offline SQL.** The CLI always works against the live database named by `DENDRUX_DATABASE_URL`; it cannot print a migration script for you to run elsewhere.
 
 ## A dedicated or a shared database
@@ -127,7 +127,7 @@ The default limits need about 12.8 MiB, so they fit both servers' defaults. The 
 
 > **The server usually closes the connection instead of answering.** In tests against MySQL 8.4 and MariaDB 10.11 with the `asyncmy` driver, an oversized statement was never answered with 1153: the server closes the connection while the driver is still sending, and the driver reports a lost connection (2006 or 2013). Dendrux therefore decides on the failure path only, at no cost to a write that succeeds: when a MySQL-family connection is lost and any value bound to the failed statement is larger than the store's `max_allowed_packet`, the store raises `StatementTooLargeError` (`code == "statement_too_large"`) after **one** attempt. It is not retried, nothing is persisted, and the next write works. A lost connection with no oversized value is an ordinary transient failure and follows the [retry rules](/docs/upgrading-to-0.6.0#database-retries). If you see these errors on large payloads, check `max_allowed_packet` first.
 
-Images are not stored in the database, so `ImagePolicy` sizes are not part of either check. Large payloads can also go to a [blob store](/docs/recipes/images#storage).
+Image bytes are not part of the `Limits` estimate: `ImagePolicy` has its own caps (5 MiB per image by default). By default they are stored in the database (`dendrux_blobs.data`), so a blob write larger than `max_allowed_packet` is still refused by the server guard above (`StatementTooLargeError`). Large payloads can also go to a [blob store](/docs/recipes/images#storage).
 
 ## Operating notes
 

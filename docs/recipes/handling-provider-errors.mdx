@@ -40,7 +40,7 @@ Every error carries:
 | `timeout_reason` | for timeouts: `connect`, `call_deadline`, `stream_idle`, `stream_total` or `deadline_during_backoff`; a non-streaming socket read timeout has `None` |
 | `safe_message` | a fixed-format summary that is safe to log, show and store |
 
-`safe_message` is built from a template, `"{provider} {category} (HTTP {status}, code {provider_code})"`, with `n/a` where a part is unknown. It never contains the vendor's message text, your prompt, or anything the model said.
+`safe_message` is built from a template, `"{provider} {category} (HTTP {status}, code {provider_code})"`, with `n/a` for an unknown status or code and `provider` when the provider is unknown. It never contains the vendor's message text, your prompt, or anything the model said.
 
 Unknown vendor codes and unmapped custom-provider codes become `provider_unknown` in safe projections. Package-issued codes retain their meaning. The raw value is only on the exception's `provider_code_raw`; do not log or return it.
 
@@ -66,14 +66,19 @@ except ProviderError as err:
     stored.error_info                 # the same summary, persisted
 ```
 
-`stream()` does not raise: it ends with a `RUN_ERROR` event that carries the same `error_info`.
+`stream()` does not raise: it ends with a `RUN_ERROR` event whose `run_result.error_info` holds the same `ErrorInfo`.
 
 When you call a provider directly (`await provider.complete(...)`, or a custom loop), the `ProviderError` itself is raised:
 
 [//]: # "docs-test: skip - fragment: relies on `provider`, defined by setup shown elsewhere"
 
 ```python
+import asyncio
+import logging
+
 from dendrux.errors import ProviderError, ProviderRateLimitError
+
+log = logging.getLogger(__name__)
 
 try:
     response = await provider.complete(messages)
@@ -85,7 +90,7 @@ except ProviderError as err:
 
 `ErrorInfo` has `category`, `retryable`, `safe_message`, `error_type`, `provider`, `model`, `status_code`, `provider_code` and `timeout_reason`. It is also stored with the run (`RunDetail.error_info`), put on the `run.error` event, and `RunResult.error`, `agent_runs.error` and `RunDetail.error` now hold the `safe_message`.
 
-Each failed provider call also writes an `llm.failed` event with the `error_info`, the `timeout_reason` and the call's duration; no billed usage is invented for it. A database failure uses the same envelope with `category="persistence_error"` and no provider fields. Provider failures are logged with `run_id`, category, status and code only, never a traceback or vendor text, so diagnose from `ErrorInfo`, not log text. Inside a custom provider, raise the `ProviderError` taxonomy: Dendrux recognises it through cause and context chains and grouped worker failures, and normalises it at its own call sites. Vendor text that your own code copies into an unrelated exception message, or into a notifier's message, is outside that protection.
+Each failed provider call also writes an `llm.failed` event with the `error_info`, the `timeout_reason` and the call's duration; no billed usage is invented for it. A database failure uses the same envelope with `category="persistence_error"` and no provider fields. Provider failures are logged with `run_id` and safe fields only (`category`, `retryable`, `provider`, `status`, `timeout_reason` and the stable code), never a traceback or vendor text, so diagnose from `ErrorInfo`, not log text. Inside a custom provider, raise the `ProviderError` taxonomy: Dendrux recognises it through cause and context chains and grouped worker failures, and normalises it at its own call sites. Vendor text that your own code copies into an unrelated exception message, or into a notifier's message, is outside that protection.
 
 ## Should I retry?
 
@@ -119,7 +124,7 @@ AnthropicProvider(model="claude-sonnet-4-6", call_timeout=None)   # no total dea
 
 > **`call_timeout=None` removes the cap on retries too.** The deadline is also what stops the SDK's own retries from re-running a call. With `None`, a slow or failing request can be retried by the SDK after it has already produced (and been billed for) output, so one logical call can be paid for more than once. Keep a deadline unless you have a reason not to; the network read timeout is still set a little above the longest deadline.
 
-When a deadline fires the call is abandoned and not retried again, and you get `ProviderTimeoutError`. The network read timeout is always set a little above the longest deadline, so a stalled connection cannot hang for hours even with `call_timeout=None`.
+When a deadline fires the call is abandoned and not retried again. You get `ProviderTimeoutError` with `timeout_reason` `call_deadline`, `stream_idle` or `stream_total`; if the deadline fires while the client is waiting to retry a rate limit or unavailable response, the error keeps that `rate_limit` or `unavailable` category, sets `retryable=False` and carries `timeout_reason="deadline_during_backoff"`. The network read timeout is always set a little above the longest deadline, so a stalled connection cannot hang for hours even with `call_timeout=None`.
 
 The old `timeout=` argument still works as a shorthand that sets both `call_timeout` and `stream_idle_timeout`, and prints a `DeprecationWarning`.
 

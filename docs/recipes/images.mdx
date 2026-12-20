@@ -95,26 +95,49 @@ Where this plugs into the rest of the tool pipeline:
 
 ## A client tool that returns an image
 
-A `@tool(target="client")` pauses the run. Your app runs the tool and sends the result back; attach the images on the `ToolResult`:
+A `@tool(target="client")` pauses the run. Read the current pause first, run each pending client tool, and send the results back; attach the images on the `ToolResult`. A submit must answer every pending call in that pause once, so this single-call recipe requires exactly one pending `take_screenshot` call. If the model made several parallel client calls, run all of them and send one `ToolResult` per call.
 
-[//]: # "docs-test: skip - fragment: relies on `run_id`, defined by setup shown elsewhere"
+[//]: # "docs-test: skip - fragment: relies on `run_id`, `agent` and `capture_screenshot`, defined by setup shown elsewhere"
 
 ```python
 import json
+
 from dendrux.media import Image
+from dendrux.store import RunStore
 from dendrux.types import ToolResult
 
+# Snapshot the request scope, the current pause and the exact pending call
+# before doing any work.
+tenant_id = "acme"
+target_run_id = run_id
+async with RunStore.from_database_url("sqlite+aiosqlite:///app.db") as store:
+    pause = await store.get_pending(target_run_id, tenant_id=tenant_id)
+if pause is None or pause.kind != "client_tool":
+    raise RuntimeError("run is not waiting for a client tool")
+if len(pause.tool_calls) != 1 or pause.tool_calls[0].name != "take_screenshot":
+    raise RuntimeError("this recipe answers exactly one pending take_screenshot call")
+call = pause.tool_calls[0]
+pause_id = pause.pause_id
+call_id = call.id
+call_name = call.name
+
+# Dispatch the snapshotted call and produce its image.
+png = await capture_screenshot()
+
+# Submit with the original identifiers. A changed pause or call is refused
+# instead of being answered with a stale result.
 result = await agent.submit_tool_results(
-    run_id,
+    target_run_id,
     [
         ToolResult(
-            name="take_screenshot",
-            call_id=pending["id"],
+            name=call_name,
+            call_id=call_id,
             payload=json.dumps("Captured."),
             images=(Image.from_bytes(png),),
         )
     ],
-    tenant_id="acme",
+    tenant_id=tenant_id,
+    expected_pause_id=pause_id,
 )
 ```
 
@@ -150,7 +173,7 @@ What this means for your code:
 - Code or queries that read `data` out of an MCP image block in `tool_calls.result` or a trace will no longer find it. The stub carries `image_index` and `mime_type`; the bytes are a blob.
 - `MCPConnection.call_tool(...)` is unchanged: it still returns the legacy envelope with base64, and an `is_error` result that contains image blocks keeps its v0.3.0 error text, base64 included, so treat that text as sensitive. Only agent runs get image parts.
 - MCP image handling is lenient so a server quirk cannot fail a whole call: base64 wrapped across lines is accepted, a `mimeType` that disagrees with the bytes is ignored (the detected type is used), and an image that cannot be used (unsupported type such as SVG, corrupt, over a cap) becomes a note in the tool result, `[image from MCP could not be used: <reason>]`, while the call still succeeds with the other images. A local `@tool` returning the same inputs is strict and fails.
-- An `is_error` result from a server never puts image bytes into the error message; each image block renders as `[image omitted]`.
+- In an agent run, an `is_error` result from a server never puts image bytes into the error message; each image block renders as `[image omitted]`.
 
 ## How each provider receives images
 
@@ -281,7 +304,7 @@ class BlobStore(Protocol):
     async def delete(self, key: BlobKey) -> None: ...                                 # absent = success
 ```
 
-`key.object_name` is a safe object key (`<tenant>/<sha256>/<generation>`). One store per deployment: rows record that bytes are external, not which store, so every Agent and `RunStore` must be configured with the same one, and you own its lifetime. Dendrux never trusts it: every `get` is verified before use. See the [S3 recipe](/docs/recipes/images-s3).
+`key.object_name` is a safe object key (`<url-quoted tenant scope>/<sha256>/<generation>`). One store per deployment: rows record that bytes are external, not which store, so every Agent and `RunStore` must be configured with the same one, and you own its lifetime. Dendrux never trusts it: every `get` is verified before use. See the [S3 recipe](/docs/recipes/images-s3).
 
 **Without a database** an Agent keeps images in a process-local `InMemoryBlobStore` (256 MiB by default). That is not durable: nothing survives the process, and an `ImageRef` you keep after the run may stop resolving once the space is reclaimed.
 

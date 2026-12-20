@@ -12,11 +12,12 @@ FastAPI; install your web framework separately if you use the example below.
 
 | Primitive | Purpose |
 | --- | --- |
-| get_pending(run_id, tenant_id=...) | Current PendingPause, or None when not paused |
+| get_pending(run_id, tenant_id=...) | Current PendingPause, or None when not paused; for a managed subagent workflow ask the root run id |
+| get_pendings(run_id, tenant_id=...) | Every external pause a managed workflow or its run waits on, in stable order |
 | follow(run_id, tenant_id=..., after_sequence_index=...) | Redacted live StoredEvent values, FollowHeartbeat and FollowEnd |
 | get_event_view(run_id, event, tenant_id=...) | Contextual event view using the verified active pause and recorded model arguments |
 | redact_event(event) | Conservative standalone event projection; unverified active approval arguments fail closed |
-| get_subtree(run_id, tenant_id=..., max_nodes=...) | Delegated runs; inspect pending state on each waiting child |
+| get_subtree(run_id, tenant_id=..., max_nodes=...) | Delegated runs; for legacy (non-managed) delegations, inspect pending state on each waiting child |
 
 Reads validate their arguments before they query: a malformed id, tenant, cursor,
 filter or flag raises `ValueError` with a fixed message, which your route maps to
@@ -57,11 +58,17 @@ and can contain real personal data. Approval and input calls use model-sent argu
 (PII placeholders when applicable). If `args_hidden=True`, stop and request resolution
 on the server; never replace unavailable args with `{}` or approve blind.
 
+For a managed subagent workflow, call `get_pending` (or `get_pendings` for every
+external pause) with the root run id: a child's pause comes back addressed to the
+root, carrying `pause_id`, `agent_name`, `agent_path` and `origin_run_id`. Walking
+`get_subtree` and calling `get_pending` on each waiting child is only for legacy
+(non-managed) delegated runs.
+
 Use the matching Agent submit method for each kind, and send the pause back with
 the answer. Send `pause_id` down with the form and pass it as `expected_pause_id=`
 when the actor decides. A decision aimed at an older pause then raises
 `PauseStatusMismatchError` (answer 409) instead of acting on the newer one, and
-approving without a pause id raises `InputValidationError` (answer 400). After a
+approving without a pause id raises `InputValidationError` (`from dendrux.types import InputValidationError`, answer 400). After a
 409, call `get_pending` again before asking the actor again; never retry the old
 decision. See [Pause ids and stale submits](/docs/architecture/pause-resume#pause-ids-and-stale-submits).
 
@@ -72,7 +79,7 @@ decision. See [Pause ids and stale submits](/docs/architecture/pause-resume#paus
 `follow` reads all watched runs in batches through one coordinator per `RunStore`
 (woken by live updates when you build the reader as `RunStore(state_store)` over a state store that has them; a reader from `from_engine` or `from_database_url` polls) and adds terminal drain, redaction,
 heartbeats, capacity (500 followers per store by default, and 100 per tenant scope)
-and a maximum iteration duration (default 900 seconds). The per-scope cap counts each
+and a maximum follow duration (default 900 seconds). The per-scope cap counts each
 tenant, all untenanted followers together and all `UNSCOPED` followers together,
 so a single-tenant app with more than 100 live readers per process builds
 `EventFeed(store, max_followers_per_tenant=None)` and calls `feed.follow(...)`.
