@@ -245,6 +245,55 @@ async def test_first_stop_still_stops_the_worker_and_later_stops_queue_nothing(
         assert driver._tx.qsize() == 0
 
 
+def _recording_stop(monkeypatch, *, delegate: bool) -> list[object]:
+    """Patch aiosqlite's own stop(); record what each call that reaches it returns."""
+    original = aiosqlite.Connection.stop
+    returned: list[object] = []
+
+    def stop(connection):  # noqa: ANN001, ANN202
+        if delegate:
+            future = original(connection)
+        else:  # a driver whose stop() leaves its other state alone
+            future = asyncio.get_running_loop().create_future()
+            future.set_result(None)
+        returned.append(future)
+        return future
+
+    monkeypatch.setattr(aiosqlite.Connection, "stop", stop)
+    return returned
+
+
+async def test_first_stop_returns_the_drivers_future_and_later_stops_return_none(
+    tmp_path, monkeypatch
+) -> None:
+    async with _guarded(tmp_path) as driver:
+        reached = _recording_stop(monkeypatch, delegate=True)
+        first = driver.stop()
+        assert reached == [first]
+        assert first is not None
+        assert driver.stop() is None
+        assert driver.stop() is None
+        assert reached == [first], "a repeated stop reached aiosqlite"
+        await asyncio.wait_for(first, timeout=2)
+        assert await _worker_exits(driver)
+
+
+async def test_repeat_stops_are_recognised_without_the_drivers_own_state(
+    tmp_path, monkeypatch
+) -> None:
+    driver = await aiosqlite.connect(tmp_path / "own-state.db")
+    _SQLiteStatements(driver)
+    stop = aiosqlite.Connection.stop
+    try:
+        reached = _recording_stop(monkeypatch, delegate=False)
+        first = driver.stop()
+        assert driver.stop() is None
+        assert reached == [first], "the guard relied on aiosqlite's internal stop state"
+    finally:
+        await asyncio.wait_for(stop(driver), timeout=2)  # the real stop ends the worker
+        assert await _worker_exits(driver)
+
+
 async def test_unclosed_connection_freed_by_the_cycle_collector_stops_its_worker(
     tmp_path,
 ) -> None:
@@ -350,6 +399,21 @@ class _RecordingConnection(sqlite3.Connection):
         super().close()
 
 
+async def _settle(tasks: list[asyncio.Task]) -> list[asyncio.Task]:
+    """Wait for ``tasks`` with a bound, cancel any still running, return those that never end.
+
+    Waits without cancelling first, so a close that is only slow still finishes cleanly.
+    """
+    if not tasks:
+        return []
+    _, pending = await asyncio.wait(tasks, timeout=2)
+    for task in pending:
+        task.cancel()
+    if pending:
+        _, pending = await asyncio.wait(pending, timeout=2)
+    return list(pending)
+
+
 async def test_interrupted_close_runs_before_finalize_and_physical_close(
     tmp_path, monkeypatch
 ) -> None:
@@ -366,10 +430,13 @@ async def test_interrupted_close_runs_before_finalize_and_physical_close(
     stepped, busy, release = asyncio.Event(), asyncio.Event(), threading.Event()
     loop = asyncio.get_running_loop()
     fetchall = aiosqlite.Cursor.fetchall
-    close = aiosqlite.Connection.close
+    close, stop = aiosqlite.Connection.close, aiosqlite.Connection.stop
+    close_entered, force_stopped = asyncio.Event(), asyncio.Event()
     paused: list[int] = []
     workers: list[threading.Thread] = []
     closes: list[asyncio.Task] = []
+    unfinished: list[asyncio.Task] = []
+    failure: BaseException | None = None
     holder = None
 
     def hold() -> None:
@@ -380,7 +447,13 @@ async def test_interrupted_close_runs_before_finalize_and_physical_close(
     async def recording_close(connection) -> None:
         if _ARMED.is_set():  # SQLAlchemy's shielded graceful close during terminate
             closes.append(asyncio.current_task())
+            close_entered.set()
         await close(connection)
+
+    def recording_stop(connection):  # noqa: ANN001, ANN202
+        if _ARMED.is_set():  # SQLAlchemy's force stop after the second cancel
+            force_stopped.set()
+        return stop(connection)
 
     async def pause_stepped_read(cursor):
         nonlocal holder
@@ -394,6 +467,7 @@ async def test_interrupted_close_runs_before_finalize_and_physical_close(
 
     monkeypatch.setattr(aiosqlite.Cursor, "fetchall", pause_stepped_read)
     monkeypatch.setattr(aiosqlite.Connection, "close", recording_close)
+    monkeypatch.setattr(aiosqlite.Connection, "stop", recording_stop)
     writer = asyncio.create_task(
         store.finalize_with_event(
             "parent",
@@ -405,26 +479,27 @@ async def test_interrupted_close_runs_before_finalize_and_physical_close(
     try:
         await asyncio.wait_for(stepped.wait(), timeout=2)
         _ARMED.set()
-        writer.cancel()
-        await asyncio.sleep(0.1)
-        writer.cancel()
-        await asyncio.sleep(0.1)
-        release.set()  # timing is pinned elsewhere; this test checks only the order
+        writer.cancel()  # interrupts the read; the pool then starts the shielded close
+        await asyncio.wait_for(close_entered.wait(), timeout=2)
+        writer.cancel()  # lands on the shield, so SQLAlchemy force-stops the driver
+        await asyncio.wait_for(force_stopped.wait(), timeout=2)
+        release.set()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(writer, timeout=3)
         await asyncio.wait_for(holder, timeout=2)
         # The close task ends only after the worker's close result reached the loop, so
         # teardown never cancels it mid-close. It must end even though SQLAlchemy's force
         # stop came first: aiosqlite's own stop() in its finally is then a no-op.
-        assert closes, "the cancelled write never started a graceful close"
-        for closing in closes:
-            await asyncio.wait_for(asyncio.shield(closing), timeout=2)
-            assert closing.done()
+        done, _ = await asyncio.wait(closes, timeout=2)  # never cancels the close
+        assert done == set(closes), "the graceful close did not finish after a force stop"
         await asyncio.to_thread(workers[0].join, 2)
         assert not workers[0].is_alive()
         kinds = [kind for kind, _ in _ORDER]
         assert _ORDER[0] == ("cursor_close", paused[0]), _ORDER
         assert kinds.index("rollback") < kinds.index("close"), _ORDER
+    except BaseException as exc:
+        failure = exc
+        raise
     finally:
         release.set()
         _ARMED.clear()
@@ -432,9 +507,13 @@ async def test_interrupted_close_runs_before_finalize_and_physical_close(
         await asyncio.gather(writer, return_exceptions=True)
         if holder is not None:
             await asyncio.gather(holder, return_exceptions=True)
+        unfinished = await _settle(closes)  # only this test's close tasks
+        if unfinished and failure is not None:
+            failure.add_note(f"graceful close tasks still pending after cleanup: {unfinished}")
         await engine.dispose()
         # The cancelled terminate leaves SQLAlchemy's record to the garbage collector.
         writer = None
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", "The garbage collector", SAWarning)
             gc.collect()
+    assert not unfinished, f"graceful close tasks still pending after cleanup: {unfinished}"

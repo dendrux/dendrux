@@ -104,8 +104,9 @@ class _Guard:
 # (pool, loop) -> guard. An entry exists while a task holds or waits for the lock, or
 # while a close its holder abandoned is still running. Otherwise an idle pool or a
 # closed event loop is never kept alive by this map. Limit: an abandoned close that
-# never finishes (aiosqlite 0.22.1 close() after stop(); file engines are guarded by
-# _StopOnceConnection, in-memory ones are not) never runs its callbacks, so
+# never finishes (aiosqlite 0.22.1 close() after stop(); file engines on a plain
+# aiosqlite connection are guarded by _StopOnceConnection, in-memory engines and custom
+# aiosqlite.Connection subclasses are not) never runs its callbacks, so
 # that pool's lock stays held and its entry (pool and loop) stays here for the life
 # of the process; other sessions on that engine wait (with the WAIT_WARNING_S warning).
 _GUARDS: dict[tuple[Pool, asyncio.AbstractEventLoop], _Guard] = {}
@@ -125,12 +126,17 @@ class _StopOnceConnection(aiosqlite.Connection):
     skips the wait when ``stop()`` returns None. A class, not a per-instance wrapper:
     aiosqlite's ``__del__`` calls ``stop()`` during cycle collection, after weak
     references are cleared, and the first stop must still end the worker thread then.
+    The record of that first stop is Dendrux's own, not aiosqlite's private state.
     """
 
+    _dendrux_stopped = False  # immutable class default; the first stop() sets it per instance
+
     def stop(self) -> asyncio.Future[Any] | None:
-        if not self._running:  # only stop() clears it
+        if self._dendrux_stopped:
             return None
-        return super().stop()
+        future = super().stop()
+        self._dendrux_stopped = True  # after queueing, so a failed stop() can be retried
+        return future
 
 
 class _SQLiteStatements:
