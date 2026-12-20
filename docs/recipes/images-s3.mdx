@@ -60,6 +60,8 @@ class S3BlobStore:
             try:
                 return self._s3.get_object(Bucket=self._bucket, Key=self._name(key))["Body"].read()
             except ClientError as exc:
+                # Without s3:ListBucket on the bucket, S3 answers a missing key with
+                # 403 AccessDenied, not NoSuchKey; that is a real error and re-raises.
                 if exc.response["Error"]["Code"] in ("NoSuchKey", "404"):
                     return None
                 raise
@@ -72,7 +74,7 @@ class S3BlobStore:
         )
 ```
 
-The IAM policy needs `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` on the prefix. S3 reports a delete of a missing object as success, which is what the protocol asks for. `put` of the same key with the same bytes is safe to repeat.
+The IAM policy needs `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` on the prefix. A `GetObject` for a missing key answers `404 NoSuchKey` only when the caller also has `s3:ListBucket` on the bucket; without it, S3 answers `403 AccessDenied` even for a missing key. Grant `s3:ListBucket` on the bucket for the sample's absent-object path (`None`), and never map `AccessDenied` to `None`: a genuine permission failure is re-raised by the sample. S3 reports a delete of a missing object as success, which is what the protocol asks for. `put` of the same key with the same bytes is safe to repeat.
 
 ## Wiring it in
 
