@@ -77,7 +77,7 @@ def _waiting_for_expression(store: _StoreHost) -> ColumnElement[str | None]:
     )
 
 
-def _cancel_run_query(run_id: str, tenant_id: CancelTenant) -> Select[tuple[AgentRun]]:
+def _cancel_run_query(run_id: str, tenant_id: CancelTenant) -> Select[Any]:
     check_cancel_tenant(tenant_id)
     return (
         select(AgentRun)
