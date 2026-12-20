@@ -76,7 +76,7 @@ async def test_pg_cancel_versus_eight_grandchild_binds(
             event.listen(pool.sync_engine, "handle_error", database_error)
             stores.append(store_for_engine(pool))
         original_lock = stores[0]._lock_managed_root
-        original_mark = stores[8].mark_cancel_requested
+        original_mark = stores[8].mark_scoped_cancel_requested
 
         async def gated_lock(session, request):
             await original_lock(session, request)
@@ -108,7 +108,7 @@ async def test_pg_cancel_versus_eight_grandchild_binds(
             return await stores[index].bind_managed_child(requests[index])
 
         monkeypatch.setattr(stores[0], "_lock_managed_root", gated_lock)
-        monkeypatch.setattr(stores[8], "mark_cancel_requested", marked)
+        monkeypatch.setattr(stores[8], "mark_scoped_cancel_requested", marked)
         tasks = []
         stack.push_async_callback(close_tasks, tasks)
         async with asyncio.timeout(30):

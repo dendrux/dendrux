@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, NoReturn, cast
 from dendrux import _codes
 from dendrux._warnings import _developer_stacklevel
 from dendrux.errors import StoreCapabilityError
-from dendrux.runtime.state import StoreCapabilities, unclaimed_store
+from dendrux.runtime.state import StoreCapabilities, _ClaimedStateStore, unclaimed_store
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -108,6 +108,19 @@ def _capability_target(store: Any) -> Any:
     # RunStore's init wrapper exposes its store for inspection only. Calls must
     # still go through the wrapper so initialization and closed checks run.
     return inspect.getattr_static(store, "_capability_store", store)
+
+
+def _cancel_claim_binding(
+    store: StateStore | None, run_id: str
+) -> tuple[int, weakref.ReferenceType[object]] | None:
+    if not isinstance(store, _ClaimedStateStore) or store._run_id != run_id:
+        return None
+    target = _capability_target(unclaimed_store(store))
+    try:
+        store_ref = weakref.ref(target)
+    except TypeError:
+        return None
+    return store.claim_epoch, store_ref
 
 
 def validate_capabilities(store: Any) -> StoreCapabilities:

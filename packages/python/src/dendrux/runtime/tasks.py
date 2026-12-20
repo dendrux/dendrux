@@ -31,8 +31,8 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from weakref import ReferenceType, WeakKeyDictionary, WeakSet, WeakValueDictionary, ref
 
 from dendrux import _codes
-from dendrux.runtime._capabilities import _capability_target
-from dendrux.runtime.state import _ClaimedStateStore, unclaimed_store
+from dendrux.runtime._capabilities import _cancel_claim_binding, _capability_target
+from dendrux.runtime.state import unclaimed_store
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
@@ -387,19 +387,17 @@ class RunTaskManager:
         tenant_id: CancelTenant,
         interrupt: asyncio.Event | None = None,
     ) -> None:
-        if isinstance(store, _ClaimedStateStore) and store._run_id == run_id:
-            target = _capability_target(unclaimed_store(store))
-            try:
-                store_ref = ref(target)
-            except TypeError:
-                return
-            self._bind_scoped_cancel(
-                run_id,
-                tenant_id=tenant_id,
-                claim_epoch=store.claim_epoch,
-                interrupt=interrupt,
-                store_ref=store_ref,
-            )
+        binding = _cancel_claim_binding(store, run_id)
+        if binding is None:
+            return
+        claim_epoch, store_ref = binding
+        self._bind_scoped_cancel(
+            run_id,
+            tenant_id=tenant_id,
+            claim_epoch=claim_epoch,
+            interrupt=interrupt,
+            store_ref=store_ref,
+        )
 
     def _bind_scoped_cancel(
         self,
