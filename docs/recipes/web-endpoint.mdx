@@ -24,7 +24,7 @@ Building the `Agent` object is essentially free. The cost is in the resources it
 | --- | --- | --- |
 | DB engine | A new connection pool every request | Build the store once at startup: create one `state_store` per process and pass it to every Agent. Since 0.5.0 an `Agent(database_url=...)` with the same URL and options shares one reference-counted pool, so per-request Agents no longer multiply pools, but you must close every Agent and you lose control of the pool size. The Agent ignores `DENDRUX_DATABASE_URL` in 0.6 and logs `database_url_env_ignored` once per process when set without an effective store. See [Scaling workers](/docs/guides/scaling). |
 | MCP source | Re-spawns a subprocess / reconnects + re-lists tools | Share one process-wide `MCPRuntime`; `bind()` per request with the requester's `tenant_key`. |
-| Provider client | Loses connection keep-alive | Use a request-owned provider unless your application has an explicit non-Agent owner for a shared provider. |
+| Provider client | Loses connection keep-alive | Use a request-owned provider; `Agent.close()` closes its provider, so a provider cannot be shared across Agents. |
 
 [//]: # "docs-test: skip - fragment: relies on `os`, defined by setup shown elsewhere"
 
@@ -33,7 +33,7 @@ Building the `Agent` object is essentially free. The cost is in the resources it
 from dendrux.db.session import get_engine
 from dendrux.mcp import MCPRuntime, MCPSource
 from dendrux.store import store_for_engine
-from fastapi import Depends
+from fastapi import Depends, HTTPException
 
 engine = await get_engine(os.environ["DATABASE_URL"])  # shared singleton
 STORE  = store_for_engine(engine)
@@ -55,15 +55,20 @@ class GitHubCredentials:
         return {"Authorization": f"Bearer {token}"}
 
 # ---- per request ----
-# current_tenant resolves the tenant from the authenticated session.
+# current_session is your authenticated session; tenant and principal come from it, never
+# from the request body.
 @app.post("/chat")
-async def chat(req, tenant: str = Depends(current_tenant)):
+async def chat(req, session=Depends(current_session)):
+    tenant, principal = session.tenant_id, session.user_id
+    allowed = allowed_mcps_for(tenant, principal)          # your connector policy
+    if any(m not in allowed or m not in MCP_SOURCES for m in req.enabled_mcps):
+        raise HTTPException(status_code=403, detail="connector not allowed")
     views = [
         MCP_RUNTIME.bind(                       # synchronous, no I/O; cheap per request
-            connection_key=m,
+            connection_key=f"{m}:{principal}",  # stable per-user connection inside the tenant
             tenant_key=tenant,                  # per-tenant connections and credentials
             source=MCP_SOURCES[m],
-            credentials=GitHubCredentials(req.user_id),
+            credentials=GitHubCredentials(principal),
         ).tools()
         for m in req.enabled_mcps
     ]
@@ -93,7 +98,7 @@ In a multi-tenant service, pass the authenticated caller's `tenant_id=` on every
 
 `MCPRuntime` makes MCP ownership explicit: `agent.close()` releases the agent's MCP leases but does not close shared MCP connections. Always close every request-scoped Agent (the `async with` above guarantees it), or its lease can pin a connection and delay runtime shutdown. The runtime keeps each tenant's connection warm for the next request, retires it after `idle_timeout`, and the application closes the runtime during worker shutdown. See [MCP](/docs/architecture/mcp) for tenancy, credentials, capacity, and telemetry.
 
-An Agent owns and closes the provider passed to it, so this example uses a provider recipe string to create one per request. Do not hand an Agent a shared provider unless your application has deliberately coordinated that provider's ownership outside the Agent lifecycle. Close application-owned pools at worker shutdown:
+An Agent owns and closes the provider passed to it, so this example uses a provider recipe string to create one per request; never hand an Agent a provider that other requests share. Close application-owned resources at worker shutdown:
 
 [//]: # "docs-test: skip - fragment: relies on `app`, defined by setup shown elsewhere"
 
@@ -114,7 +119,7 @@ async with Agent(provider="anthropic:claude-haiku-4-5", prompt="...", strict_ten
     print((await agent.run("hi")).answer)
 ```
 
-`provider="vendor:model"` builds the provider for you — reading the API key from the environment — the same way `database_url` builds an engine, and `async with` closes it. Supported vendors: `anthropic`, `openai`, `openai-responses`, `openrouter`. Pass a provider **instance** when you need full configuration (custom `base_url`, explicit `api_key`, sampling defaults) or when pooling across requests.
+`provider="vendor:model"` builds the provider for you — reading the API key from the environment — the same way `database_url` builds an engine, and `async with` closes it. Supported vendors: `anthropic`, `openai`, `openai-responses`, `openrouter`. Pass a provider **instance** when you need full configuration (custom `base_url`, explicit `api_key`, sampling defaults). The Agent owns and closes that instance too.
 
 ## Switching model or vendor per turn
 
@@ -145,13 +150,26 @@ Both work with a freshly built Agent, possibly in a different process. One thing
 
 ```python
 # start
-await agent.run(text, metadata={"thread_id": tid, "config_id": cfg_id}, tenant_id=tenant)
+result = await agent.run(text, metadata={"thread_id": tid}, tenant_id=tenant)
+await app_db.save_run_config(tenant, result.run_id, cfg_id)   # tenant-scoped run -> config
+# If result is paused, send result.pause_id to the client with the pending calls.
 
-# later — resume with the SAME config the run started with
-run = await store.get_run(run_id, tenant_id=tenant)
-agent = build_agent(load_config(run.meta["config_id"]))
-await agent.submit_tool_results(run_id, results, tenant_id=tenant)
+# later — the client posts its tool results with the required pause_id it was given
+cfg_id = await app_db.run_config(tenant, run_id)      # tenant-scoped; None for another tenant's run
+if cfg_id is None:
+    return {"error": "not found"}
+if await store.get_pending(run_id, tenant_id=tenant) is None:
+    return {"error": "run is not waiting for tool results"}
+async with build_agent(load_config(cfg_id)) as agent:   # closes the provider and its leases
+    await agent.submit_tool_results(
+        run_id,
+        results,
+        expected_pause_id=pause_id,   # the token the client received; stale raises PauseStatusMismatchError
+        tenant_id=tenant,
+    )
 ```
+
+The pause token round-trips through your client: require it in your write route's request schema (`pause_id: str`, never `None`, which skips the stale-token comparison), send `result.pause_id` with the pending calls, and pass the returned value as `expected_pause_id=`. Dendrux compares it with the stored pause and raises `PauseStatusMismatchError` for a stale token instead of resuming a newer pause; your route maps that typed error to HTTP 409.
 
 New *turns* can use the user's latest model/tool selection; an *in-flight* run should be resumed with its own config (especially if it paused waiting on a client tool the user may have since toggled off).
 

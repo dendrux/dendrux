@@ -29,9 +29,10 @@ There are two ways to link your product data to Dendrux, and which you pick is a
 
 ```sql
 CREATE TABLE chats (
-    id       TEXT PRIMARY KEY,        -- your ID format (ULID/UUID)
-    user_id  TEXT NOT NULL,
-    title    TEXT,
+    id        TEXT PRIMARY KEY,       -- your ID format (ULID/UUID)
+    tenant_id TEXT NOT NULL,          -- owning tenant; authorize chat access by tenant and user
+    user_id   TEXT NOT NULL,
+    title     TEXT,
     created_at TIMESTAMPTZ DEFAULT now()
 );
 
@@ -50,8 +51,15 @@ Add `dendrux_run_id` (and a `status`) to the assistant message. That one column 
 
 ```sql
 ALTER TABLE messages
-    ADD COLUMN status         TEXT NOT NULL DEFAULT 'complete',  -- 'pending' | 'streaming' | 'complete' | 'error'
-    ADD COLUMN dendrux_run_id TEXT;                              -- set on assistant messages; links to agent_runs.id
+    ADD COLUMN client_request_id TEXT,                             -- stable client send ID; one turn per chat and request
+    ADD COLUMN history_snapshot  JSONB,                            -- assistant placeholder: completed prior transcript for this turn
+    ADD COLUMN status            TEXT NOT NULL DEFAULT 'complete', -- 'pending' | 'streaming' | 'complete' | 'error'
+    ADD COLUMN dendrux_run_id    TEXT;                             -- canonical run id; null until confirmed
+
+CREATE UNIQUE INDEX uq_messages_turn_user
+    ON messages(chat_id, client_request_id) WHERE role = 'user';
+CREATE UNIQUE INDEX uq_messages_turn_assistant
+    ON messages(chat_id, client_request_id) WHERE role = 'assistant';
 ```
 
 This is the right call for a prototype or a linear chat where one assistant message is produced by exactly one run and there is no regenerate. One lookup, no joins.
@@ -64,12 +72,15 @@ Model the **turn** as its own entity: one row ties together a user message, the 
 CREATE TABLE agent_run_links (
     id                   TEXT PRIMARY KEY,
     chat_id              TEXT NOT NULL REFERENCES chats(id),
+    client_request_id    TEXT NOT NULL,                   -- stable client send ID; one turn per chat and request
+    history_snapshot     JSONB NOT NULL,                  -- completed prior transcript snapshot for this turn
     user_message_id      TEXT NOT NULL REFERENCES messages(id),
-    assistant_message_id TEXT REFERENCES messages(id),   -- null while pending; set once the answer row exists
-    dendrux_run_id       TEXT UNIQUE,                     -- null until the run starts; unique so a run links to one turn
+    assistant_message_id TEXT REFERENCES messages(id),    -- the placeholder; reused on retries
+    dendrux_run_id       TEXT UNIQUE,                     -- canonical run id; null until confirmed
     status               TEXT NOT NULL DEFAULT 'pending', -- the TURN lifecycle lives here, not on the message
     created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (chat_id, client_request_id)
 );
 
 CREATE INDEX idx_agent_run_links_chat ON agent_run_links(chat_id);
@@ -81,7 +92,7 @@ Why this is the better shape for a real product:
 - **Status lives in the right place.** The turn lifecycle (`pending` to `streaming` to `complete` or `error`) is a property of the linkage, not of the message content. Keeping it on the link row lets your `messages` rows stay as pure content.
 - **Your `messages` table carries zero Dendrux columns.** All coupling to Dendrux is isolated in this one table, which is exactly the boundary this page is about.
 
-Two modeling notes. Pick a single owner for turn status (the link row, not also the message) so they cannot drift. And decide whether `assistant_message_id` is nullable: if you create the assistant placeholder up front, as the lifecycle below does, it can be `NOT NULL`; if you create the link while still `pending` before any answer row exists, keep it nullable. `dendrux_run_id` stays null until the run starts and is `UNIQUE` so a run can never be double-linked; set it the moment you have it, which is immediately from `stream().run_id`, before the first token.
+Two modeling notes. Pick a single owner for turn status (the link row, not also the message) so they cannot drift. And decide whether `assistant_message_id` is nullable: if you create the assistant placeholder up front, as the lifecycle below does, it can be `NOT NULL`; if you create the link while still `pending` before any answer row exists, keep it nullable. Store a completed transcript snapshot on the turn when it is created, so a retry keeps the exact same `history=` even if a formerly pending turn finishes later. `dendrux_run_id` stays null until the run is confirmed canonical: a root `RUN_STARTED` event, or a tenant-scoped persisted run stamped for this turn. It is `UNIQUE` so a run can never be double-linked. Do not store `stream().run_id` before the stream iterates: with `idempotency_key=` it is provisional until the first iteration resolves the key, and error events or a failed result can repeat that provisional id. Never clear a previously confirmed link on a failed retry.
 
 ### Which to use
 
@@ -107,55 +118,108 @@ Each `agent.run()` is one turn. Dendrux reads the `history=` you give it as inpu
 
 ## The request lifecycle for one turn
 
-Here is the full path of a single chat message in a streaming app. The run ID is available immediately from the stream (before the first token), so you can link the assistant message at creation time and fill its content as the stream completes.
+Here is the full path of a single chat message in a streaming app. The client sends a stable `request_id` with the message and reuses it on retries. The route authenticates the chat for the caller's tenant and user before any read or write, atomically resolves one app turn per `(chat_id, request_id)` or refuses a reused request id with different input, and uses the turn's saved input and completed transcript snapshot. The assistant placeholder starts with `dendrux_run_id` NULL: `stream.run_id` is provisional while an idempotency key is unresolved, and error events or a failed result can repeat that provisional id, so the route saves a link only when a root `RUN_STARTED` event or a tenant-scoped persisted run for this turn confirms it.
+
+The example assumes app-owned helpers and one app-owned reader: `db.get_chat(chat_id, tenant_id=..., user_id=...)` returns the chat only when it belongs to that tenant and user; `db.resolve_turn(chat_id=..., client_request_id=..., user_text=...)` atomically inserts the turn's user row (saving `user_text`), assistant placeholder and (Pattern B) link row keyed by `(chat_id, client_request_id)`, storing the completed prior transcript as `history_snapshot`, or returns the existing turn; it raises `db.TurnConflictError` if the request id was reused with different text. `db.set_turn_run_id` and `db.finish_turn` store only a confirmed canonical run id, never clear an existing link, and write the answer and status. `store` is an application-owned `RunStore` reader used to confirm that a persisted run belongs to this tenant and turn, and `NewMessage` carries `text` and `request_id`.
 
 [//]: # "docs-test: skip - fragment: relies on `app`, defined by setup shown elsewhere"
 
 ```python
+from fastapi import Depends, HTTPException
+from fastapi.responses import StreamingResponse
+from dendrux.chat import ChatMessage
+from dendrux.store import RunStore
+from dendrux.types import RunEventType
+
 @app.post("/chats/{chat_id}/messages")
-async def post_message(chat_id: str, body: NewMessage, user: User = Depends(auth)):
-    # 1. Load the PREVIOUS turns from YOUR db, before saving the new message,
-    #    and convert them to Dendrux's input type. history is the earlier
-    #    transcript only; the current message goes in user_input, never in both.
-    rows = await db.load_messages(chat_id)
+async def post_message(
+    chat_id: str,
+    body: NewMessage,
+    user: User = Depends(auth),
+    store: RunStore = Depends(get_store),
+):
+    # 0. Authorize the chat for the authenticated user and tenant before any
+    #    read or write. A missing or foreign chat gets the same 404.
+    chat = await db.get_chat(chat_id, tenant_id=user.org_id, user_id=user.id)
+    if chat is None:
+        raise HTTPException(404, "chat not found")
+
+    # 1. Atomically get-or-create ONE app turn for this client request id.
+    #    Unique constraints make concurrent or retried POSTs resolve the same
+    #    user row, placeholder, transcript snapshot and run link; reusing the
+    #    request id with different text is refused before anything streams.
+    try:
+        turn = await db.resolve_turn(
+            chat_id=chat.id,
+            client_request_id=body.request_id,
+            user_text=body.text,
+        )
+    except db.TurnConflictError:
+        raise HTTPException(409, "request_id reused with different input")
+    if not turn.created and turn.status == "streaming":
+        # The first request's run is still active; do not start a second one.
+        raise HTTPException(409, "turn already in progress")
+
+    # 2. Use the saved input and the turn's original completed transcript
+    #    snapshot. A turn that was pending when this turn was created cannot
+    #    change replay input when it later completes.
     history = [
-        ChatMessage.user(m.content) if m.role == "user" else ChatMessage.assistant(m.content)
-        for m in rows
-        if m.status == "complete"
+        ChatMessage.user(m["content"]) if m["role"] == "user" else ChatMessage.assistant(m["content"])
+        for m in turn.history_snapshot
     ]
 
-    # 2. Persist the user's message in YOUR db.
-    turn_id = await db.save_message(chat_id, role="user", content=body.text, status="complete")
-
-    # 3. Start the run. run_id is available before iteration. The idempotency
-    #    key makes a retried HTTP request return the same run instead of a new one.
+    # 3. Start the run with a key derived from the stable app turn id. A retry
+    #    with the same client request id resolves the same turn, key and input,
+    #    so Dendrux returns the stored run instead of creating a second one.
     stream = agent.stream(
-        user_input=body.text,
+        user_input=turn.user_text,
         history=history,
         tenant_id=user.org_id,
-        idempotency_key=f"turn-{turn_id}",
-        metadata={"thread_id": chat_id, "user_id": user.id, "app_turn_id": turn_id},
+        idempotency_key=f"turn-{turn.turn_id}",
+        metadata={
+            "thread_id": chat.id,
+            "user_id": user.id,
+            "tenant_id": user.org_id,
+            "app_turn_id": turn.turn_id,
+            "request_id": body.request_id,
+        },
     )
 
-    # 4. Create the assistant placeholder linked to the run up front.
-    assistant_id = await db.save_message(
-        chat_id, role="assistant", content=None,
-        status="streaming", dendrux_run_id=stream.run_id,
-    )
+    async def confirmed_run_id(candidate: str | None) -> str | None:
+        if candidate is None:
+            return None
+        runs = await store.list_runs(
+            tenant_id=user.org_id,
+            metadata_filter={"thread_id": chat.id, "app_turn_id": turn.turn_id},
+            limit=10,
+        )
+        return candidate if any(r.run_id == candidate for r in runs) else None
 
-    # 5. Stream tokens to the client. Text written before a tool call
-    #    ("Let me look that up...") is commentary, not the answer.
+    # 4. The placeholder already exists with dendrux_run_id NULL. Confirm the
+    #    canonical id from a root RUN_STARTED event, or from a persisted run
+    #    scoped to this tenant and stamped for this turn. Error events and a
+    #    failed result can repeat the provisional stream.run_id: never save it.
     async def emit():
+        confirmed = turn.dendrux_run_id  # keep a prior confirmed link on failure
         async with stream:
             async for event in stream:
+                if event.type == RunEventType.RUN_STARTED and event.run_id is not None:
+                    confirmed = event.run_id
+                    await db.set_turn_run_id(turn.turn_id, confirmed)
                 if event.type == RunEventType.TEXT_DELTA:
                     yield sse({"iteration": event.iteration, "text": event.text})
                 elif event.phase == "commentary":
                     yield sse({"iteration": event.iteration, "phase": "commentary"})
-        # 6. Persist the final answer (never the concatenated deltas) to YOUR db.
+        # 5. Persist the final answer (never the concatenated deltas) and a
+        #    confirmed run link only; finish_turn never clears an existing link.
         result = stream.result
-        await db.update_message(
-            assistant_id,
+        if confirmed is None and result is not None:
+            confirmed = await confirmed_run_id(result.run_id)
+            if confirmed is not None:
+                await db.set_turn_run_id(turn.turn_id, confirmed)
+        await db.finish_turn(
+            turn.turn_id,
+            dendrux_run_id=confirmed,
             content=result.answer if result else None,
             status="complete" if result and result.status == "success" else "failed",
         )
@@ -167,7 +231,7 @@ Do not build the stored answer by concatenating every `TEXT_DELTA`: a tool-using
 
 The non-streaming version is the same shape with `await agent.run(...)` in place of the stream, saving `result.answer` and `result.run_id` after it returns.
 
-The example above uses Pattern A (the run ID and status on the assistant message). With Pattern B, the steps are identical except the run ID and status live on a turn row instead: at step 4 insert an `agent_run_links` row (`user_message_id`, the freshly created `assistant_message_id`, `dendrux_run_id=stream.run_id`, `status='streaming'`), and at step 6 update that link row's status to `complete` while writing the answer to the plain `messages` row. Same choreography, one extra row write, and your `messages` table stays free of Dendrux columns.
+The example above uses Pattern A (the run ID and status on the assistant message). With Pattern B, the steps are identical except the run ID, status and transcript snapshot live on an `agent_run_links` turn row instead: `db.resolve_turn` inserts the link row (`client_request_id`, `user_message_id`, the freshly created `assistant_message_id` placeholder, `history_snapshot`, `dendrux_run_id` NULL, `status='streaming'`) atomically with the two message rows and returns the existing row on a retry; a conflicting `client_request_id` is refused before streaming. When a root `RUN_STARTED` event or a tenant-scoped persisted run confirms the canonical id, update the link row's `dendrux_run_id`; at the finish step update its status to `complete` while writing the answer to the plain `messages` row, and never clear an existing link on failure. Same choreography, one extra row write, and your `messages` table stays free of Dendrux columns.
 
 ## The history rule
 
@@ -176,6 +240,8 @@ The example above uses Pattern A (the run ID and status on the assistant message
 The most common way to break the rule is to save the new user message and then reload "all messages in the chat" to build `history`. Load first, or exclude the row you just wrote, as the lifecycle above does. A small conversion helper keeps it in one place:
 
 ```python
+from dendrux.chat import ChatMessage
+
 def to_history(rows) -> list[ChatMessage]:
     return [
         ChatMessage.user(m.content) if m.role == "user" else ChatMessage.assistant(m.content)
@@ -215,7 +281,7 @@ PRODUCT_STATUS = {
 
 ## When a turn fails
 
-Create the assistant placeholder before the run starts (as in the lifecycle above) and give it a failed state, so the user never sees a spinner that never ends. On `error`, store your own short message ("Something went wrong, try again") and keep the Dendrux `run_id` on the turn so support can find the audit trail. For a retryable error (`result.error_info.retryable`), offer a retry button that calls `agent.retry(run_id)`; for a refusal or content filter, show the product message you choose rather than the provider's. Do not show `result.error` verbatim: since 0.5.0 it is a fixed, safe summary, but it is still not written for end users. Details: [Handling provider errors](/docs/recipes/handling-provider-errors).
+Create the assistant placeholder before the run starts (as in the lifecycle above) and give it a failed state, so the user never sees a spinner that never ends. On `error`, store your own short message ("Something went wrong, try again") and keep the Dendrux `run_id` on the turn so support can find the audit trail. For a retryable error (`result.error_info.retryable`), offer a retry button that calls `agent.retry(run_id, tenant_id=...)`; for a refusal or content filter, show the product message you choose rather than the provider's. Do not show `result.error` verbatim: since 0.5.0 it is a fixed, safe summary, but it is still not written for end users. Details: [Handling provider errors](/docs/recipes/handling-provider-errors).
 
 ## Production smoke test
 
@@ -223,13 +289,13 @@ Run this once after every deploy of the integration, in staging first:
 
 1. **App migrations.** Apply your own schema changes.
 2. **Dendrux migrations.** Run `dendrux db migrate`, then `dendrux db check` (exit code 0 means current). A Postgres database that was not migrated fails at startup with `SchemaOutOfDateError`.
-3. **Start the app.** Check the log for `FutureWarning`s about 0.6 defaults.
-4. **Create a chat** in your UI or API.
-5. **Send a message** and wait for the answer. Send a second message that depends on the first, to prove `history=` works.
-6. **Inspect your transcript.** Your `messages` rows should hold the user text and the assistant answer, and the turn row should hold the `dendrux_run_id`.
-7. **Inspect the Dendrux run.** `RunStore.get_run(run_id, tenant_id=...)` should show `success`, the right `tenant_id`, your `thread_id` and `app_turn_id` in `meta`, and token usage. `get_events` should show `run.started` through `run.completed`; `get_llm_calls` should show the model you expect.
-8. **Check isolation.** Ask for the same `run_id` with a different tenant; you should get `None` or a 404, never data.
-9. **Retry the request.** Re-send step 5's request with the same idempotency key; you should get the same `run_id`, not a second run.
+3. **Start the app.** Check the log for unexpected warnings or errors.
+4. **Create a chat** in your UI or API as a signed-in user.
+5. **Send a message** (the client supplies a `request_id`) and wait for the answer. Send a second message with a new `request_id` that depends on the first, to prove `history=` works.
+6. **Inspect your transcript.** The first turn has exactly one user row, one assistant placeholder (reused on retries) and, in Pattern B, one `agent_run_links` row. The assistant row holds the answer with status `complete`; the turn (or the assistant row in Pattern A) holds the canonical `dendrux_run_id` and the completed transcript snapshot it was created with.
+7. **Inspect the Dendrux run.** `RunStore.get_run(run_id, tenant_id=...)` should show `success`, the right `tenant_id`, and token usage; find the run by its `thread_id` and `app_turn_id` through `RunStore.list_runs(tenant_id=..., metadata_filter=...)`. `get_events` should show `run.started` through `run.completed`; `get_llm_calls` should show the model you expect.
+8. **Check isolation and ownership.** Ask for the same `run_id` with a different tenant; you should get `None` or a 404, never data. Request a `chat_id` owned by another user or tenant: the route answers 404 before reading or writing app history.
+9. **Retry the request.** Re-send the exact same POST with the same client `request_id`: the app resolves the existing turn and placeholder, reuses the saved input and original transcript snapshot, and Dendrux returns the same canonical `run_id` (a cached result). Your app DB still has one user row, one placeholder and one turn row, and Dendrux still has one run. Re-sending that `request_id` with different text returns 409 before streaming and starts no run.
 
 ## Recommended metadata keys
 
@@ -242,12 +308,12 @@ metadata={
     "thread_id": str(chat_id),     # the conversation; the canonical chatbot key
     "user_id": str(user_id),       # who asked
     "tenant_id": str(tenant_id),   # for your own metadata_filter queries (not the isolation field)
-    "app_turn_id": str(turn_id),   # the turn row in your agent_run_links table
+    "app_turn_id": str(turn_id),   # the app turn: agent_run_links.id (Pattern B) or user_message_id (Pattern A)
     "request_id": request_id,      # ties a run to your HTTP/trace logs
 }
 ```
 
-Isolation between tenants is the separate `tenant_id=` argument on `run()` and every other call, not a metadata key; pass both. Keys are restricted to `[A-Za-z0-9_-]+` for filter safety (so a key like `dendrux.x`, which is reserved for Dendrux's own metadata, is rejected). Metadata is capped at 64 KiB. With these in place you can answer "every run in this chat," "this user's cost this month," or "the run behind request X" without touching your own tables. The query mechanics are in [Chatbot threads](/docs/recipes/chatbot-threads#querying-every-run-in-a-thread).
+Isolation between tenants is the separate `tenant_id=` argument on `run()` and every other call, not a metadata key; pass both. `metadata_filter` keys are restricted to `[A-Za-z0-9_-]+` for filter safety, so keep your metadata keys in that shape; top-level metadata keys starting with `dendrux.` are reserved for Dendrux's own metadata and are rejected. Metadata is capped at 64 KiB (`Limits.max_metadata_bytes`). With these in place you can answer "every run in this chat," "this user's cost this month," or "the run behind request X" without touching your own tables. The query mechanics are in [Chatbot threads](/docs/recipes/chatbot-threads#querying-every-run-in-a-thread).
 
 ## Read through the public APIs, not raw SQL
 

@@ -331,7 +331,7 @@ A `LiveUpdates` subclass needs two methods; the base class owns batching, de-dup
 
 You never parse messages. On the wire a message is a compact JSON array of run-id strings of at most `max_message_bytes` UTF-8 bytes, built and read by the base class; a message that does not decode to a list of non-empty strings within the limits is dropped whole and counted. A batch of ids is split into as many messages as it needs and handed to one `send` call.
 
-This loopback bus delivers hints inside one process. It runs as it is: a mock model, no API key and a temporary SQLite file. Replace the queue with NATS, Kafka, a socket or whatever your platform provides. The full example with a follower is `examples/40_live_updates.py`.
+This loopback bus delivers hints inside one process. It runs as it is: a mock model, no API key and a temporary SQLite file. Replace the queue with NATS, Kafka, a socket or whatever your platform provides. The full example with a follower is `packages/python/examples/40_live_updates.py`.
 
 The queue holds at most `max_inbound` messages, even without a listener. Overflow drops the oldest message and records a gap. Before delivering retained messages, the iterator yields one `LiveUpdates.GAP` for all drops since its previous gap, so readers can catch up from the store.
 

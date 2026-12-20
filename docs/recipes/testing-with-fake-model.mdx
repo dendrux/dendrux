@@ -88,7 +88,7 @@ Without `output_type=`, the answer is checked against the schema the call carrie
 
 ## Errors and assertions
 
-A script that cannot answer raises `FakeModelScriptError`, a `LookupError`. Its `code` is one of `exhausted`, `no_when_match`, `invalid_json`, `schema_mismatch`, `unsupported_schema` or `unknown_agent`. The message names the agent, the turn and counts, never message text or arguments.
+A script that cannot answer raises `FakeModelScriptError`, a `LookupError`. Its `code` is one of `exhausted`, `no_when_match`, `predicate_error` (a `when()` predicate raised), `invalid_json`, `schema_mismatch`, `unsupported_schema` or `unknown_agent`. The message names the agent, the turn and counts where relevant, never message text or arguments.
 
 A fan-out child whose script fails is isolated by the runtime: the parent sees a failed tool result (`managed_child_failed`) and can still succeed. So end a test with an assertion:
 

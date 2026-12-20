@@ -18,7 +18,7 @@ A run can be paused in four ways. Each maps to a status on the `agent_runs` row 
 | `waiting_client_tool` | A tool declared with `target="client"` is called. The runtime stops before executing it and expects the client to run it and submit the result. | `submit_tool_results(run_id, results=...)` |
 | `waiting_human_input` | The loop returns a `Clarification` action, signalling that the model needs free-text input from a human to continue. The built-in tool-calling strategy never returns one on its own (a text-only reply is a final answer), so this pause needs a strategy that does; a built-in ask-the-user tool is planned. | `submit_input(run_id, text=...)` |
 | `waiting_approval` | A tool declared in `require_approval=[...]`, or a call the [`before_tool` hook](/docs/architecture/tool-policy) gated, is about to run. The runtime pauses to gate the call. | `submit_approval(run_id, approved=True, expected_pause_id=...)` or `submit_approval(run_id, decisions={...}, expected_pause_id=...)` (with a stored id, strict tenancy requires it for denials too) |
-| `paused` | `request_pause(run_id)` was called, or a [budget](/docs/architecture/budget) with `on_exceed="pause"` was reached. Nothing is pending; the run simply stopped at a checkpoint. | `submit_resume(run_id)` |
+| `paused` | `request_pause(run_id)` was called, or a [budget](/docs/architecture/budget) with `on_exceed="pause"` was reached. No external input is needed; the run stopped at a checkpoint (a requested pause between approved calls may retain pending calls; see below). | `submit_resume(run_id)` |
 
 All four follow the same shape: runtime hits a pause point, persists pending metadata, writes `run.paused`, and returns. A later call to the matching `submit_*` method loads the row, atomically flips the status back to `running`, and re-enters the loop.
 
@@ -61,7 +61,7 @@ For format 2, traces hold the provider conversation: `seed` rows for the initial
 
 ## What resume does
 
-A `submit_*` call checks tenant scope, status and the expected pause id before claiming the run. Format-2 submissions are committed with the claim, then consumed in a fenced transaction. A crash before consumption leaves a durable submission for recovery; a crash after consumption does not append the input twice. The loop reconstructs its in-memory state from durable rows. Clients round-trip the run id, tenant scope and pause id.
+A `submit_*` call checks tenant scope, status and the expected pause id before claiming the run. Format-2 submissions are committed with the claim, then consumed in a fenced transaction. A crash before consumption leaves a durable submission for recovery; a crash after consumption does not append the input twice. The loop reconstructs its in-memory state from durable rows. Clients keep the run id, tenant scope, pause id and the pending calls' original ids and names together: `submit_tool_results` must answer the full pending set with matching call ids and tool names, and `decisions=` must name exactly the approval-gated call ids; missing, duplicate or unknown ids are rejected instead of partially applied.
 
 The full cycle, end to end. `run()` returns a paused result; a later call (which could be in a different process holding only the `run_id`) resumes it to completion:
 
@@ -120,7 +120,7 @@ A multi-tenant service passes `tenant_id=` to every `submit_*` call, to `resume`
 
 ## The atomic claim
 
-Two operators can answer one pause at the same time. The database claim checks the expected status and pause generation, advances `claim_epoch` and changes the run to `running` atomically. Only one caller wins. The submit family reports a lost claim as `RunAlreadyClaimedError`; a wrong status or generation is a `PauseStatusMismatchError`.
+Two operators can answer one pause at the same time. The database claim checks the expected status and pause generation, advances `claim_epoch` and changes the run to `running` atomically. Only one caller wins. The submit family reports a lost claim as `RunAlreadyClaimedError`; a run paused for a different reason, or a stale pause generation, raises `PauseStatusMismatchError` (`reason="status"` or `reason="pause_id"`). A terminal run raises `RunAlreadyTerminalError`, and a run in another non-paused state raises `RunNotPausedError`.
 
 Format-2 submissions are stored in the same transaction as the claim. Completion is fenced by the winning epoch; the final assistant trace and terminal event commit with finalization. A worker whose claim was replaced cannot overwrite the new owner. Cooperative cancellation is checked at execution boundaries; a late cancellation request does not undo a completed effect or final answer.
 
@@ -129,9 +129,9 @@ Format-2 submissions are stored in the same transaction as the claim. Completion
 The atomic claim guarantees one winner, but it cannot tell whether the winner was answering the pause they actually saw. A browser tab left open for an hour can approve a pause that has since been replaced by a newer one on the same run. Since 0.5.0 every pause has a `pause_id` (a ULID) to close that gap.
 
 - The id is stored in the run's pause state and exposed on `RunResult.pause_id`, on `PendingPause.pause_id` (`RunStore.get_pending`), on `PausePair.pause_id` (`RunStore.get_pause_page`) and on the `run.paused` event. Pauses recorded before 0.5.0 have none.
-- Every `submit_*` method, `resume` and `resume_stream` accepts `expected_pause_id=`. If the run's current pause has a different id, nothing is claimed, nothing is written, and the call raises `PauseStatusMismatchError` with `reason="pause_id"` (HTTP 409). The error carries `expected_pause_id` and `current_pause_id`.
-- **Approving a pause with a stored id requires the token in either tenancy mode.** `submit_approval(approved=True)`, a `decisions=` batch that approves any call, and `resume` of a `waiting_approval` run raise `InputValidationError` (field `expected_pause_id`, code `pause_id_required`, a `ValueError`) when the token is missing, before anything is claimed. A denial alone does not authorize execution. With a state store and `strict_tenancy=True` (the 0.6 default), every continuation of a pause with an id requires the token, including denials. Strict tenancy does not add requirements to an Agent without a store. Under `strict_tenancy=False` non-approving continuations keep optional tokens. If the stored pause has no id, no token is required, including for approval; this lets pauses recorded before 0.5 drain. Every pause written by 0.6, including reclaim re-pauses, has an id.
-- A token must be a non-empty string of at most 26 characters without NUL or lone surrogates; anything else raises `InputValidationError` and never reaches the database.
+- Every continuation method — `submit_tool_results`, `submit_input`, `submit_approval`, `submit_resume`, `resume` and `resume_stream` — accepts `expected_pause_id=`. If the run's current pause has a different id, nothing is claimed and nothing is written. The awaited methods (`submit_tool_results`, `submit_input`, `submit_approval`, `submit_resume`, `resume`) raise `PauseStatusMismatchError` with `reason="pause_id"`, `expected_pause_id` and `current_pause_id`; an application route can map that to HTTP 409 like the other `RunControlError` conflicts when the check happens before the response headers are sent. `resume_stream` is lazy and does not raise a typed `PauseStatusMismatchError`: a stale id or wrong pause status surfaces during iteration as a `RUN_ERROR` event whose `run_result.meta["error_type"]` names the error while the durable run stays paused. HTTP 409 is only possible if a stream wrapper detects that conflict before starting the response; once streaming has started, the error stays a `RUN_ERROR` event in the stream.
+- **Approving a pause with a stored id requires the token in either tenancy mode.** `submit_approval(approved=True)`, a `decisions=` batch that approves any call, and `resume` of a `waiting_approval` run raise `InputValidationError` (field `expected_pause_id`, code `pause_id_required`, a `ValueError`) when the token is missing, before anything is claimed. A denial alone does not authorize execution. With a state store and `strict_tenancy=True` (the 0.6 default), every continuation of a pause with an id requires the token, including denials. Strict tenancy does not add requirements to an Agent without a store. Under `strict_tenancy=False` non-approving continuations keep optional tokens on a plain run; managed subagent continuations always require the token, even with `strict_tenancy=False`. If the stored pause has no id, no token is required, including for approval; this lets pauses recorded before 0.5 drain. Every pause written by 0.6, including reclaim re-pauses, has an id.
+- A token must be a non-empty string of at most 26 characters without NUL or lone surrogates; anything else raises `InputValidationError` before any claim or write.
 
 [//]: # "docs-test: skip - fragment: relies on `agent`, defined by setup shown elsewhere"
 
@@ -145,7 +145,7 @@ await agent.submit_approval(
 
 Round-trip the id through your client: send it down with the approval request and send it back with the decision. After a `PauseStatusMismatchError`, fetch the pending pause again with `RunStore.get_pending` and ask the actor again; do not retry the old decision.
 
-Validation (agent name, `pause_id`, call ids) runs before the claim and again inside the claim transaction, and a failure after the claim releases it back to the paused status, so a rejected submit never leaves the run stuck as `running`.
+Validation (agent name, `pause_id`, call ids) runs before the claim and again inside the claim transaction, so a validation failure rolls back and leaves the run paused. An eligible failure after the claim but before the submission is consumed or work starts (an ordinary exception, not `StoreOutcomeUnknown`) releases the claim back to the paused status on a store that supports claim release (an integer `claim_epoch` and `release_run_claim`); a store without that support falls back to persisting `error`, and a release that itself fails can leave the row `running` for `sweep` and `reclaim` to settle. Once work has started or the submission has been consumed, a failure persists `error`; there is no blanket claim release after work starts.
 
 Pause state uses schema version 1 or 2 according to the run's pinned format. Unknown keys are tolerated, but older workers cannot reconstruct format-2 history. Upgrade every worker and reader before activation. Format-2 checkpoints preserve validated JSON provider options within a 2 KiB bound; do not pass credentials or headers as persisted options. See [Upgrading to 0.6.0](/docs/upgrading-to-0.6.0).
 
@@ -182,7 +182,7 @@ async def request_pause(
 - **Top of every iteration**, right after the cancel check.
 - **Between the approved calls** of a resumed approval batch, before any further side effect. The rest of the batch is saved with the decisions already made and continues on resume without asking again.
 
-Nothing is preempted. An LLM call already in flight and a tool already running both finish first, and then the pause lands. The waiting `run()` call (or stream) returns a `RunResult` with `status == PAUSED`; the log gets a `run.paused` event with `reason="requested"` and, if you gave one, `message` (capped at 500 characters). The event's `pending_tool_calls` is empty.
+Nothing is preempted. An LLM call already in flight and a tool already running both finish first, and then the pause lands. The waiting `run()` call (or stream) returns a `RunResult` with `status == PAUSED`; the log gets a `run.paused` event with `reason="requested"` and, if you gave one, `message` (capped at 500 characters). The event's `pending_tool_calls` is empty for an ordinary pause; a pause that lands between the approved calls of a resumed approval batch keeps the unexecuted remainder (and any held client calls) in `pending_tool_calls`, as described above.
 
 What `request_pause` does by run state:
 
@@ -215,16 +215,18 @@ A budget pause is a `paused` run with `pause_reason="budget"`. It resumes the sa
 
 ### Cascade
 
-`cascade=True` (the default) also flags every non-terminal descendant, the delegated child runs, over a point-in-time snapshot of the subtree: deepest first, `run_id` last. A child created after the snapshot is not flagged.
+For a legacy delegated child run, `cascade=True` (the default) also walks every descendant over a point-in-time snapshot of the subtree, deepest first, `run_id` last: running descendants get the flag, while waiting, paused or terminal ones report `already_waiting`, `already_paused` or `terminal`. A child created after the snapshot is not flagged.
 
-**Cascade is flag propagation, not a resumable call stack.** Be precise about what it gives you:
+**For legacy delegated child runs, cascade is flag propagation, not a resumable call stack.** Be precise about what it gives you:
 
 - Each flagged run pauses at its *own* next checkpoint, independently.
 - A paused child returns a paused `RunResult` to the tool that delegated to it. The parent's tool records whatever that tool returns, and the parent pauses at its own next checkpoint.
 - **Resume is per run.** `submit_resume(child_id)` continues the child, but it never rewrites the tool result the parent already recorded. Dendrux does not re-inject the child's eventual answer into the parent.
 - If the parent's delegation tool needs the child's final answer, the tool or your application owns that correlation: resume the child, wait for it to finish, then supply the outcome to the parent however your design requires (a note via [`submit_note`](/docs/architecture/inbox) is one option).
 
-> Nested delegation is the case to plan for. A parent that delegates to a child, and a child that delegates to a grandchild, gives you three separate runs to resume. Use `RunStore.get_subtree(run_id, max_nodes=...)` to list them with their statuses, and resume them one by one.
+> For legacy delegated runs, nested delegation is the case to plan for. A parent that delegates to a child, and a child that delegates to a grandchild, gives you three separate runs to resume. Use `RunStore.get_subtree(run_id, max_nodes=...)` to list them with their statuses, and resume them one by one.
+
+**Managed subagents are answered through the root.** A root with managed `subagents` flags its whole bound workflow deepest first even with `cascade=False`; a `SingleCall` child ignores a requested pause, and a ReAct child's final in-flight model call has the same gap. A child's pause surfaces on the root: `result.pendings` (and `RunStore.get_pending` / `get_pendings` on the root) carries the child's `pause_id` and `origin_run_id`. Answer it by submitting to the **root** id with that `pause_id` as `expected_pause_id`; managed continuations always require the token, even with `strict_tenancy=False`. When the child finishes, Dendrux returns its saved answer to its parent and continues toward the root. Direct control of a child id, including `submit_resume(child_id)`, raises `ManagedChildControlError` (`managed_root_required`). A parent waiting on subagents is exempt from `abandoned_waiting`; a root budget paused with `on_exceed="pause"` can pause one or more leaves, each resumed through the root with its own token. See [Managed subagents](/docs/guides/subagents).
 
 `tenant_id=` scopes the request: when given, `run_id` must belong to exactly that tenant (`None` means untenanted) or `RunNotFoundError` is raised, and the cascade only reaches descendants of the same tenant. Omit it only with `strict_tenancy=False` for trusted, single-tenant use; with a state store and the default strict agent, omission raises `TenantScopeRequiredError`.
 

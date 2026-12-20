@@ -14,11 +14,13 @@ Dendrux gives you a third channel: `context=`. One new type, one new argument, n
 ```python
 from dendrux import Agent, ContextBlock
 
-result = await agent.run(user_message, history=chat_history, context=[
+result = await agent.run(user_message, history=chat_history, tenant_id=tenant, context=[
     ContextBlock(project.instructions, kind="project_instructions", placement="stable"),
     ContextBlock(retrieved_docs,       kind="retrieved_doc",        placement="dynamic"),
 ])
 ```
+
+`tenant_id=` is the signed-in caller's tenant. A persisted agent defaults to `strict_tenancy=True` and raises `TenantScopeRequiredError` without it; use `tenant_id=None` for an untenanted app. An agent without a database accepts the same argument.
 
 ## The one decision: `placement`
 
@@ -40,12 +42,12 @@ Retrieved chunks change every turn, so they are `dynamic` — which is the defau
 [//]: # "docs-test: skip - fragment: relies on `agent`, defined by setup shown elsewhere"
 
 ```python
-result = await agent.run(question, context=[
+result = await agent.run(question, tenant_id=tenant, context=[
     ContextBlock(doc.text, kind="retrieved_doc", source=doc.url) for doc in docs
 ])
 ```
 
-`kind` and `source` are opaque — Dendrux carries them for your audit and telemetry but never interprets them. Your app owns its taxonomy.
+`kind` and `source` are opaque — Dendrux carries them for your audit but never interprets them. Your app owns its taxonomy.
 
 ## Project context out of the prompt
 
@@ -56,7 +58,7 @@ Project instructions are *runtime context*, not agent *identity*. Move them out 
 ```python
 agent = Agent(provider=p, prompt="You are Orbit's assistant.")   # identity only
 
-result = await agent.run(user_message, history=chat_history, context=[
+result = await agent.run(user_message, history=chat_history, tenant_id=tenant, context=[
     ContextBlock(project.instructions, kind="project_instructions",
                  placement="stable", source=f"project:{project.id}"),
     ContextBlock(project.memory_text,  kind="project_memory", placement="stable"),
@@ -71,11 +73,15 @@ result = await agent.run(user_message, history=chat_history, context=[
 [//]: # "docs-test: skip - fragment: relies on `project`, defined by setup shown elsewhere"
 
 ```python
+from dendrux.chat import ChatMessage
+
 history = []
 stable = [ContextBlock(project.instructions, placement="stable")]
 
 while (msg := next_user_message()):
-    result = await agent.run(msg, history=history, context=stable + fresh_docs_for(msg))
+    result = await agent.run(
+        msg, history=history, context=stable + fresh_docs_for(msg), tenant_id=tenant
+    )
     history.append(ChatMessage.user(msg))
     history.append(ChatMessage.assistant(result.answer))
 ```
@@ -84,7 +90,7 @@ while (msg := next_user_message()):
 
 Blocks fold into user-message **text**, so the wire stays a clean user/assistant alternation on every provider — no consecutive same-role messages, no per-provider special-casing. On Anthropic, the stable head gets an explicit cache breakpoint; on OpenAI, automatic prefix caching covers the same frozen prefix. See [Prompt cache](/docs/architecture/prompt-cache) for how the cached prefix is built.
 
-`examples/28_context_blocks.py` demonstrates the round trip against real APIs — a stable block written on turn 1 and read back from cache on turn 2, on both Anthropic and OpenAI.
+`packages/python/examples/28_context_blocks.py` demonstrates the round trip against real APIs — a stable block written on turn 1 and read back from cache on turn 2, on both Anthropic and OpenAI.
 
 ## What the model sees
 
