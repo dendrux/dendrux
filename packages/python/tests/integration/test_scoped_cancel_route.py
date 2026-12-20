@@ -237,3 +237,101 @@ async def test_scoped_cancel_retry_interrupts_only_for_authorized_tenant(store):
     finally:
         provider.gate.set()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("entry", ["start", "resume"])
+@pytest.mark.parametrize("phase", ["started", "text", "error"])
+@pytest.mark.parametrize("replacement", ["batch", "stream"])
+async def test_scoped_delayed_stream_close_preserves_replacement(store, entry, phase, replacement):
+    from dendrux import Agent, tool
+    from dendrux.runtime._scoped_cancel import CancelMark
+    from dendrux.runtime.state import claimed_store
+    from dendrux.runtime.tasks import _ScopedSignals
+    from dendrux.types import LLMResponse, RunEventType, ToolCall, ToolResult
+    from tests._helpers.gated_provider import GatedStreamLLM
+    from tests._helpers.gates import wait_for_gate
+
+    @tool(target="client")
+    async def read_data() -> str:
+        return ""
+
+    class Provider(GatedStreamLLM):
+        async def _events(self):
+            if phase == "error":
+                raise RuntimeError("synthetic stream failure")
+            async for event in super()._events():
+                yield event
+
+    before = LLMResponse(tool_calls=[ToolCall(name="read_data", params={})])
+    provider = Provider(before=[before] if entry == "resume" else None)
+    agent = Agent(
+        prompt="test", provider=provider, state_store=store, tools=[read_data], strict_tenancy=False
+    )
+    if entry == "resume":
+        paused = await agent.run("read", tenant_id="owner")
+        pending = await store.get_pause_state(paused.run_id)
+        call_id = pending["pending_tool_calls"][0]["id"]
+        stream = agent.resume_stream(
+            paused.run_id,
+            tool_results=[ToolResult(name="read_data", call_id=call_id, payload='"done"')],
+            tenant_id="owner",
+        )
+    else:
+        stream = agent.stream("read", tenant_id="owner")
+
+    manager = agent._task_manager
+    events = stream.__aiter__()
+    target = {
+        "started": RunEventType.RUN_RESUMED if entry == "resume" else RunEventType.RUN_STARTED,
+        "text": RunEventType.TEXT_DELTA,
+        "error": RunEventType.RUN_ERROR,
+    }[phase]
+    try:
+        async with asyncio.timeout(5):
+            async for event in events:
+                if event.type == target:
+                    break
+            else:
+                pytest.fail(f"stream did not reach {target}")
+        run_id = stream.run_id
+        old_event = manager._interrupts.get(run_id)
+        assert (old_event is None) is (phase == "started")
+        record = await store.get_run(run_id)
+        epoch = record.claim_epoch + 1
+        owned = claimed_store(store, run_id, epoch)
+        ready, finish = asyncio.Event(), asyncio.Event()
+
+        async def fake_replacement():
+            interrupt = None
+            if replacement == "stream":
+                interrupt = manager._acquire_stream_interrupt(run_id)
+            else:
+                manager.register_current(run_id)
+            manager._bind_cancel_claim(run_id, owned, tenant_id="owner", interrupt=interrupt)
+            ready.set()
+            try:
+                await finish.wait()
+            finally:
+                if interrupt is not None:
+                    manager._release_stream_interrupt(run_id, interrupt)
+                else:
+                    manager.release_current(run_id)
+
+        task = asyncio.create_task(fake_replacement())
+        try:
+            await wait_for_gate(ready, task=task)
+            await stream.aclose()
+            scope = _ScopedSignals(manager, store)
+            prove = scope.capture("owner", run_id)
+            assert prove is not None
+            if replacement == "stream":
+                current = manager._interrupts[run_id]
+                assert current is not old_event and not current.is_set()
+                prove(CancelMark(run_id, epoch))
+                assert current.is_set() and (old_event is None or not old_event.is_set())
+        finally:
+            finish.set()
+            await task
+    finally:
+        await events.aclose()
+        await stream.aclose()

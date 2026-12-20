@@ -365,6 +365,7 @@ def run_stream(
         # store is captured in the closure for the error handler.
         # Starts as the pre-provided value (often None for the lazy path).
         nonlocal run_id, extra_notifier
+        interrupt = None
         store = state_store
         startup = _run_start._RunLifecycle(run_id, store, None)
         seed_kwargs: dict[str, Any] = {}
@@ -615,7 +616,7 @@ def run_stream(
             # an in-flight provider stream owned by this process; the closing
             # wrapper guarantees the loop generator is finalized in this task
             # when the consumer abandons the stream.
-            interrupt = agent._task_manager.register_interrupt(run_id)
+            interrupt = agent._task_manager._acquire_stream_interrupt(run_id)
             agent._task_manager._bind_cancel_claim(
                 run_id, store, tenant_id=eff_tenant, interrupt=interrupt
             )
@@ -670,8 +671,7 @@ def run_stream(
             yield failures.error_event(run_id, exc, _run_outcome._stream_error_meta(mcp_meta, exc))
         finally:
             _run_images._release_memory_edges(image_runtime, store, run_id)
-            if not _shared.get("existing_run"):
-                agent._task_manager.release_interrupt(run_id)
+            agent._task_manager._release_stream_interrupt(run_id, interrupt)
 
     async def _cleanup() -> RunResult | None:
         """CAS-guarded cancellation + local lifecycle close.

@@ -302,3 +302,98 @@ async def test_scoped_group_refuses_replaced_registration_still_live_on_old_task
     finally:
         finish.set()
         await asyncio.gather(old, new, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_stale_stream_cleanup_preserves_new_batch_claim() -> None:
+    manager = RunTaskManager()
+    ready, release = asyncio.Event(), asyncio.Event()
+
+    async def old_stream() -> None:
+        old = manager._acquire_stream_interrupt(ROOT)
+        manager._bind_scoped_cancel(ROOT, tenant_id=None, claim_epoch=1, interrupt=old)
+        ready.set()
+        await release.wait()
+        manager._release_stream_interrupt(ROOT, old)
+
+    old_task = asyncio.create_task(old_stream())
+    await ready.wait()
+    manager.register_current(ROOT)
+    manager._bind_scoped_cancel(ROOT, tenant_id=None, claim_epoch=2)
+    try:
+        release.set()
+        await old_task
+        signals = _ScopedSignals(manager, None)
+        assert signals.capture(None, ROOT) is not None
+    finally:
+        manager.release_current(ROOT)
+
+
+@pytest.mark.asyncio
+async def test_stale_stream_cleanup_preserves_only_new_stream_event() -> None:
+    manager = RunTaskManager()
+    ready, release = asyncio.Event(), asyncio.Event()
+    older = []
+
+    async def old_stream() -> None:
+        interrupt = manager._acquire_stream_interrupt(ROOT)
+        older.append(interrupt)
+        manager._bind_scoped_cancel(ROOT, tenant_id=None, claim_epoch=1, interrupt=interrupt)
+        ready.set()
+        await release.wait()
+        manager._release_stream_interrupt(ROOT, interrupt)
+
+    old_task = asyncio.create_task(old_stream())
+    await ready.wait()
+    newer = manager._acquire_stream_interrupt(ROOT)
+    manager._bind_scoped_cancel(ROOT, tenant_id=None, claim_epoch=2, interrupt=newer)
+    try:
+        release.set()
+        await old_task
+        assert newer is not older[0]
+        deliver = capture(manager, None, ROOT)
+        assert deliver is not None
+        deliver(CancelMark(ROOT, 1))
+        assert not newer.is_set() and not older[0].is_set()
+        deliver(CancelMark(ROOT, 2))
+        assert newer.is_set() and not older[0].is_set()
+    finally:
+        manager._release_stream_interrupt(ROOT, newer)
+
+
+@pytest.mark.asyncio
+async def test_stream_cleanup_without_acquisition_leaves_current_event_alone() -> None:
+    manager = RunTaskManager()
+    interrupt = manager._acquire_stream_interrupt(ROOT)
+    manager._bind_scoped_cancel(ROOT, tenant_id=None, claim_epoch=2, interrupt=interrupt)
+
+    async def failed_before_acquisition() -> None:
+        manager._release_stream_interrupt(ROOT, None)
+
+    try:
+        await asyncio.create_task(failed_before_acquisition())
+        assert manager.has_interrupt(ROOT)
+        deliver = capture(manager, None, ROOT)
+        assert deliver is not None
+        deliver(CancelMark(ROOT, 2))
+        assert interrupt.is_set()
+    finally:
+        manager._release_stream_interrupt(ROOT, interrupt)
+
+
+@pytest.mark.asyncio
+async def test_old_batch_cleanup_preserves_new_stream_on_same_task() -> None:
+    manager = RunTaskManager()
+    manager.register_current(ROOT)
+    manager._bind_scoped_cancel(ROOT, tenant_id=None, claim_epoch=1)
+    newer = manager._acquire_stream_interrupt(ROOT)
+    manager._bind_scoped_cancel(ROOT, tenant_id=None, claim_epoch=2, interrupt=newer)
+
+    try:
+        manager.release_current(ROOT)
+        deliver = capture(manager, None, ROOT)
+        assert deliver is not None
+        deliver(CancelMark(ROOT, 2))
+        assert newer.is_set()
+    finally:
+        manager._release_stream_interrupt(ROOT, newer)
