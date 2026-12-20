@@ -205,6 +205,75 @@ async def test_uncancelled_close_still_raises_driver_errors(tmp_path) -> None:
             await (await _failing_cursor(driver)).close()
 
 
+async def _worker_exits(driver) -> bool:
+    await asyncio.to_thread(driver._thread.join, 2)
+    return not driver._thread.is_alive()
+
+
+async def test_close_cancelled_after_a_force_stop_still_finishes(tmp_path) -> None:
+    # SQLAlchemy's terminate: a shielded graceful close, then stop() on a second cancel.
+    async with _guarded(tmp_path) as driver:
+        async with _busy_worker(driver) as release:
+            closer = asyncio.create_task(driver.close())
+            await _until_queued(driver)
+            driver.stop()
+            closer.cancel()
+            release.set()
+        done, _ = await asyncio.wait({closer}, timeout=1)
+        assert closer in done, "close() after stop() waited for a worker that had exited"
+        assert closer.cancelled()
+        assert await _worker_exits(driver)
+
+
+async def test_plain_close_still_waits_for_the_worker_to_stop(tmp_path) -> None:
+    async with _guarded(tmp_path) as driver:
+        await asyncio.wait_for(driver.close(), timeout=2)
+        assert driver._connection is None
+        assert await _worker_exits(driver)
+
+
+async def test_first_stop_still_stops_the_worker_and_later_stops_queue_nothing(
+    tmp_path,
+) -> None:
+    async with _guarded(tmp_path) as driver:
+        stopped = driver.stop()
+        assert stopped is not None
+        await asyncio.wait_for(stopped, timeout=2)
+        assert await _worker_exits(driver)
+        assert driver._connection is None
+        assert driver.stop() is None
+        assert driver._tx.qsize() == 0
+
+
+async def test_unclosed_connection_freed_by_the_cycle_collector_stops_its_worker(
+    tmp_path,
+) -> None:
+    # aiosqlite's __del__ calls stop() after the collector has cleared weak references.
+    driver = await aiosqlite.connect(tmp_path / "leaked.db")
+    _SQLiteStatements(driver)
+    worker = driver._thread
+    driver.cycle = driver
+    del driver
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ResourceWarning)
+        gc.collect()
+    await asyncio.to_thread(worker.join, 2)
+    assert not worker.is_alive(), "a leaked connection's worker would block process exit"
+
+
+async def test_custom_connection_subclass_keeps_its_class(tmp_path) -> None:
+    class _Custom(aiosqlite.Connection):
+        pass
+
+    driver = _Custom(lambda: sqlite3.connect(tmp_path / "custom.db"), 64)
+    await driver
+    try:
+        _SQLiteStatements(driver)
+        assert type(driver) is _Custom
+    finally:
+        await driver.close()
+
+
 async def _after_a_swallowed_cancel(body) -> object:
     # Handled without uncancel(): cancelling() stays 1.
     with contextlib.suppress(asyncio.CancelledError):

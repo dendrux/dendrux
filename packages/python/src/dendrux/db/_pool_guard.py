@@ -41,7 +41,9 @@ connection as a SQLite zombie that holds the file's write lock and journal, and
 every later writer times out. A plain return to the pool is not a physical close
 and is not covered. When a cancellation interrupts a statement, the cursor close
 that follows it is queued on the worker without waiting, so a busy worker never
-holds up the cancelled caller before the pool's abort path runs.
+holds up the cancelled caller before the pool's abort path runs. Only the first
+``stop()`` of such a connection reaches aiosqlite, so a close cancelled after a
+forced stop finishes instead of waiting on a worker that has exited.
 """
 
 from __future__ import annotations
@@ -54,6 +56,7 @@ import weakref
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
+import aiosqlite
 from sqlalchemy import event
 from sqlalchemy.pool import SingletonThreadPool, StaticPool
 
@@ -101,7 +104,8 @@ class _Guard:
 # (pool, loop) -> guard. An entry exists while a task holds or waits for the lock, or
 # while a close its holder abandoned is still running. Otherwise an idle pool or a
 # closed event loop is never kept alive by this map. Limit: an abandoned close that
-# never finishes (aiosqlite 0.22.1 close() after stop()) never runs its callbacks, so
+# never finishes (aiosqlite 0.22.1 close() after stop(); file engines are guarded by
+# _StopOnceConnection, in-memory ones are not) never runs its callbacks, so
 # that pool's lock stays held and its entry (pool and loop) stays here for the life
 # of the process; other sessions on that engine wait (with the WAIT_WARNING_S warning).
 _GUARDS: dict[tuple[Pool, asyncio.AbstractEventLoop], _Guard] = {}
@@ -109,6 +113,24 @@ _WARNED: weakref.WeakSet[Pool] = weakref.WeakSet()
 
 
 _STATEMENTS_ATTR = "_dendrux_sqlite_statements"  # set on each aiosqlite connection
+
+
+class _StopOnceConnection(aiosqlite.Connection):
+    """An aiosqlite connection whose second and later ``stop()`` calls return None.
+
+    aiosqlite 0.22.1 ``close()`` calls ``stop()`` in its ``finally`` and awaits the
+    future it returns. After SQLAlchemy's forced terminate has already called
+    ``stop()``, the worker thread has exited and that future never resolves, so a
+    close cancelled at its first await hangs, and loop shutdown with it. ``close()``
+    skips the wait when ``stop()`` returns None. A class, not a per-instance wrapper:
+    aiosqlite's ``__del__`` calls ``stop()`` during cycle collection, after weak
+    references are cleared, and the first stop must still end the worker thread then.
+    """
+
+    def stop(self) -> asyncio.Future[Any] | None:
+        if not self._running:  # only stop() clears it
+            return None
+        return super().stop()
 
 
 class _SQLiteStatements:
@@ -157,6 +179,9 @@ class _SQLiteStatements:
                 raise
 
         driver._execute = _execute
+        if type(driver) is aiosqlite.Connection:
+            # Per connection; a subclass from a custom creator keeps its own class.
+            driver.__class__ = _StopOnceConnection
 
     def _mark_interrupted(self, cursor: sqlite3.Cursor) -> None:
         task = asyncio.current_task()
