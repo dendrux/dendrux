@@ -39,7 +39,9 @@ or garbage collected) first close the cursors it handed out and roll back.
 Otherwise a cursor kept alive by a retained exception traceback leaves the closed
 connection as a SQLite zombie that holds the file's write lock and journal, and
 every later writer times out. A plain return to the pool is not a physical close
-and is not covered.
+and is not covered. When a cancellation interrupts a statement, the cursor close
+that follows it is queued on the worker without waiting, so a busy worker never
+holds up the cancelled caller before the pool's abort path runs.
 """
 
 from __future__ import annotations
@@ -124,12 +126,21 @@ class _SQLiteStatements:
         self.driver = weakref.ref(driver)
         self.raw: sqlite3.Connection = driver._connection
         self.cursors: weakref.WeakSet[sqlite3.Cursor] = weakref.WeakSet()
+        # Cursors whose driver call a cancellation interrupted, with the interrupted task.
+        self.interrupted: weakref.WeakKeyDictionary[
+            sqlite3.Cursor, weakref.ref[asyncio.Task[Any]]
+        ] = weakref.WeakKeyDictionary()
 
         async def _execute(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
             # A weak reference: a strong one would tie the driver into a reference cycle.
             connection = self.driver()
             if connection is None:
                 raise sqlite3.ProgrammingError("sqlite_connection_unavailable")
+            cursor = getattr(function, "__self__", None)
+            if not isinstance(cursor, sqlite3.Cursor):
+                cursor = None
+            elif self._queued_interrupted_close(connection, cursor, function):
+                return None
 
             def _tracked() -> Any:
                 result = function(*args, **kwargs)
@@ -137,10 +148,40 @@ class _SQLiteStatements:
                     self.cursors.add(result)
                 return result
 
-            # Looked up per call, so a later patch of the class method still applies.
-            return await type(connection)._execute(connection, _tracked)
+            try:
+                # Looked up per call, so a later patch of the class method still applies.
+                return await type(connection)._execute(connection, _tracked)
+            except asyncio.CancelledError:
+                if cursor is not None:
+                    self._mark_interrupted(cursor)
+                raise
 
         driver._execute = _execute
+
+    def _mark_interrupted(self, cursor: sqlite3.Cursor) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            self.interrupted[cursor] = weakref.ref(task)
+
+    def _queued_interrupted_close(
+        self, connection: Any, cursor: sqlite3.Cursor, function: Callable[..., Any]
+    ) -> bool:
+        """Queue ``function`` unawaited if it closes a cursor whose call this task had cancelled.
+
+        Only a driver call on ``cursor`` that raised ``CancelledError`` marks it, once,
+        so a cancellation elsewhere never changes an ordinary close.
+        """
+        if getattr(function, "__name__", None) != "close":
+            return False
+        marked = self.interrupted.pop(cursor, None)
+        if marked is None or marked() is not asyncio.current_task():
+            return False
+        if not _accepts_work(connection):
+            return False
+        # The worker is FIFO: this close still runs after the interrupted statement
+        # and before the pool's finalize and close.
+        connection._tx.put_nowait((None, lambda: _close_interrupted(cursor)))
+        return True
 
     def finalize(self) -> None:
         """Close every recorded cursor, then roll back; runs on the worker thread."""
@@ -161,6 +202,20 @@ class _SQLiteStatements:
         if driver is not None:
             # aiosqlite's worker runs an item without a Future and reports nothing back.
             driver._tx.put_nowait((None, self.finalize))
+
+
+def _accepts_work(driver: Any) -> bool:
+    """aiosqlite's own preconditions for queueing; otherwise its normal path raises."""
+    return bool(driver._running and driver._connection is not None)
+
+
+def _close_interrupted(cursor: sqlite3.Cursor) -> None:
+    """Close an interrupted cursor on the worker thread; nobody awaits the result."""
+    try:
+        cursor.close()
+    except sqlite3.Error:
+        # Caught here: aiosqlite's worker would log the raw exception text.
+        logger.debug("sqlite_interrupted_cursor_close_failed")
 
 
 def _track_sqlite_statements(dbapi_connection: Any, *_args: object) -> None:
