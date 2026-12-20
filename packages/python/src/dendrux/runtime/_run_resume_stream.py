@@ -404,6 +404,11 @@ async def _stream_resume_failure(
     return await _finish_stream_resume_failure(_shared, store, err_ctx, extra_notifier, run_id, exc)
 
 
+def _failures_of(shared: dict[str, Any]) -> _run_start.FailureHandling:
+    """Return the injected failure handling, or the root handling when absent or None."""
+    return shared.get("failures") or _run_start.ROOT_FAILURES
+
+
 async def _finish_stream_resume_failure(
     _shared: dict[str, Any],
     store: StateStore | None,
@@ -413,7 +418,7 @@ async def _finish_stream_resume_failure(
     exc: Exception,
 ) -> RunStatus:
     if store is not None and _stream_resume_started(_shared):
-        failures = _shared.get("failures") or _run_start.ROOT_FAILURES
+        failures = _failures_of(_shared)
         await failures.persist(store, run_id, exc, safe_event=True)
     try:
         if err_ctx is not None:
@@ -522,7 +527,7 @@ async def _resume_error_event(
         and (isinstance(exc, (GovernanceMismatchError, SkillContinuityError)) or exc is images)
     ):
         return await on_definition_refusal(exc)
-    error = (shared.get("failures") or _run_start.ROOT_FAILURES).error_text(exc)
+    error = _failures_of(shared).error_text(exc)
     result = RunResult(
         run_id=run_id,
         status=status,
