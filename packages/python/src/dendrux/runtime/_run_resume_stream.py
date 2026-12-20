@@ -173,8 +173,7 @@ async def _stream_resume_state(
         streaming=True,
     )
     # Fallback when no caller injected it: chosen as soon as the record is known.
-    if shared is not None and shared.get("failures") is None:
-        shared["failures"] = await _run_start.failures_for(store, run_record)
+    await _bind_fallback_failures(shared, store, run_record)
 
     if stream_results is not None:
         _submit.validate_result_names(run_id, pause_state, stream_results)
@@ -402,6 +401,14 @@ async def _stream_resume_failure(
             store, run_id, _shared["expected_status"], err_ctx, exc
         )
     return await _finish_stream_resume_failure(_shared, store, err_ctx, extra_notifier, run_id, exc)
+
+
+async def _bind_fallback_failures(
+    shared: dict[str, Any] | None, store: StateStore, run_record: RunRecord | None
+) -> None:
+    """Keep an injected strategy; else pick the run's own as soon as the record is known."""
+    if shared is not None and shared.get("failures") is None:
+        shared["failures"] = await _run_start.failures_for(store, run_record)
 
 
 def _failures_of(shared: dict[str, Any]) -> _run_start.FailureHandling:
