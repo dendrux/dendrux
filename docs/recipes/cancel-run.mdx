@@ -128,7 +128,7 @@ STATE AFTER CANCEL
 
 Sets `cancel_requested=True` on the row. The runner observes the flag at two checkpoints: the top of the next iteration, and the pre-pause boundary after the current iteration's loop body returns.
 
-When the run is executing in another process, or on a different `Agent` instance, tool calls and the in-flight LLM call are **not preempted**. Cancellation is observed *between steps*. An interrupted tool can leave external systems in a partial state, so cooperative beats preemptive there. See [Cancellation](/docs/architecture/cancellation) for the design tradeoffs. (A run executing on the `Agent` instance you call `cancel_run` on is interrupted; see the next two sections.)
+A request from another process takes effect at a checkpoint. A request on an `Agent` that does not own the run also uses the durable flag. A nested batch run owned by another `Agent` can be interrupted as part of a proved group on the same task. See [Cancellation](/docs/architecture/cancellation).
 
 When the runner observes the flag, it finalizes the run as `CANCELLED` and emits `run.cancelled`. Whichever party wins the atomic CAS owns the event.
 
@@ -136,7 +136,13 @@ The returned `RunResult` is a receipt: `status` is still `running` and `meta["ca
 
 ### Batch `run()` on this `Agent` instance
 
-A batch `run()` executing in this process can be interrupted by `cancel_run(run_id)` on the same `Agent` object. With a built-in SQL store, an immediate interrupt requires a confirmed durable mark for the current claim and for each active inner run sharing the task. If any inner run is unmarked or its ownership is uncertain, the durable request takes effect at the next checkpoint. That may mean waiting for an inline tool or child run to return. When the model call or tool is interrupted, `run()` **returns** a cancellation result:
+With a built-in SQL store, an immediate batch interrupt requires confirmed durable marks for the current claims from the requested run through the innermost active run on the task. The requesting `Agent` must own the outermost marked frame and can interrupt marked inner runs owned by other instances.
+
+The requested run stops at its next checkpoint if any active inner frame is unmarked or uncertain, if any enclosing frame is unbound or uncertain, or if any stream is registered on the same task. The checkpoint may come only after an inline tool or child run returns.
+
+If a durable mark commits but its acknowledgement is lost, the request remains set. Local interruption requires a later call to confirm the exact mark for the current registration and claim.
+
+When the model call or tool is interrupted, `run()` **returns** a cancellation result:
 
 [//]: # "docs-test: skip - placeholder: `...` stands for your other arguments"
 
@@ -171,7 +177,7 @@ async with agent.stream("Draft the announcement", tenant_id=None) as stream:
 
 `run.cancelled` then carries `{"reason": "cancel_requested", "interrupted": true, "partial_output": true}`. If the model's final event had already arrived when the cancel landed, the run completes as `success` instead: a finished answer is never thrown away.
 
-The interrupt only reaches runs and streams driven by this `Agent` instance in this process. From another process, `cancel_run` sets the durable flag and the run cancels at its next checkpoint. Route interruption requests to the server that holds the stream.
+Stream interruption uses the exact registered event on this `Agent` instance. Advance and close the stream on the same consuming task. From another process, `cancel_run` sets the durable flag and the run cancels at its next checkpoint. Route interruption requests to the server that holds the stream.
 
 Closing the stream yourself (`aclose()` / leaving `async with`) also ends the run as `cancelled` and persists the partial answer, with `{"reason": "stream_closed"}`.
 

@@ -449,6 +449,39 @@ async def test_scoped_partial_suffix_defers_for_unmarked_inner_manager() -> None
 
 
 @pytest.mark.asyncio
+async def test_scoped_suffix_requires_requesting_manager_to_own_outermost_mark() -> None:
+    from dendrux.runtime.tasks import _LIVE_CANCEL_OWNERS
+
+    outer, inner = RunTaskManager(), RunTaskManager()
+    ready, finish = asyncio.Event(), asyncio.Event()
+
+    async def owner() -> None:
+        outer.register_current(ROOT)
+        outer._bind_scoped_cancel(ROOT, tenant_id=None, claim_epoch=1)
+        inner.register_current(CHILD)
+        inner._bind_scoped_cancel(CHILD, tenant_id=None, claim_epoch=1)
+        ready.set()
+        try:
+            await finish.wait()
+        finally:
+            inner.release_current(CHILD)
+            outer.release_current(ROOT)
+
+    task = asyncio.create_task(owner())
+    try:
+        await ready.wait()
+        # Dispatch a confirmed inner registration through the wrong manager.
+        key = (inner._registry_identity, CHILD, None)
+        registration = inner._cancel_registrations[CHILD]
+        signals = _ScopedSignals(outer, None)
+        assert not signals._cancel_batch(task, _LIVE_CANCEL_OWNERS[task], {key: registration})
+        assert not task.cancelling()
+    finally:
+        finish.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_scoped_suffix_refuses_ambiguous_reentrant_run() -> None:
     manager = RunTaskManager()
     manager.register_current(ROOT)
@@ -475,7 +508,8 @@ async def test_scoped_suffix_refuses_ambiguous_reentrant_run() -> None:
 
 
 @pytest.mark.asyncio
-async def test_scoped_suffix_extraction_is_bounded_by_confirmed_marks(monkeypatch) -> None:
+async def test_scoped_suffix_key_copying_stops_at_confirmed_marks(monkeypatch) -> None:
+    """Key copying stops at the marked suffix. Verification can inspect the whole stack."""
     from dendrux.runtime.tasks import _LIVE_CANCEL_OWNERS
 
     class BoundedStack(dict):
