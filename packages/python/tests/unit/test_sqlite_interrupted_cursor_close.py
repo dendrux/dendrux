@@ -366,14 +366,21 @@ async def test_interrupted_close_runs_before_finalize_and_physical_close(
     stepped, busy, release = asyncio.Event(), asyncio.Event(), threading.Event()
     loop = asyncio.get_running_loop()
     fetchall = aiosqlite.Cursor.fetchall
+    close = aiosqlite.Connection.close
     paused: list[int] = []
     workers: list[threading.Thread] = []
+    closes: list[asyncio.Task] = []
     holder = None
 
     def hold() -> None:
         workers.append(threading.current_thread())
         loop.call_soon_threadsafe(busy.set)
         release.wait(timeout=5)
+
+    async def recording_close(connection) -> None:
+        if _ARMED.is_set():  # SQLAlchemy's shielded graceful close during terminate
+            closes.append(asyncio.current_task())
+        await close(connection)
 
     async def pause_stepped_read(cursor):
         nonlocal holder
@@ -386,6 +393,7 @@ async def test_interrupted_close_runs_before_finalize_and_physical_close(
         return await fetchall(cursor)
 
     monkeypatch.setattr(aiosqlite.Cursor, "fetchall", pause_stepped_read)
+    monkeypatch.setattr(aiosqlite.Connection, "close", recording_close)
     writer = asyncio.create_task(
         store.finalize_with_event(
             "parent",
@@ -405,17 +413,15 @@ async def test_interrupted_close_runs_before_finalize_and_physical_close(
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(writer, timeout=3)
         await asyncio.wait_for(holder, timeout=2)
-        for _ in range(100):  # the worker finishes its queue after the holder
-            if ("close", 0) in _ORDER:
-                break
-            await asyncio.sleep(0.02)
-        # ("close", 0) is recorded before the real close and before the loop sees the
-        # worker's callbacks; teardown must not start until the worker has exited and
-        # the loop has run what it posted, or the orphaned close task is cancelled at
-        # the wrong await and hangs.
+        # The close task ends only after the worker's close result reached the loop, so
+        # teardown never cancels it mid-close. It must end even though SQLAlchemy's force
+        # stop came first: aiosqlite's own stop() in its finally is then a no-op.
+        assert closes, "the cancelled write never started a graceful close"
+        for closing in closes:
+            await asyncio.wait_for(asyncio.shield(closing), timeout=2)
+            assert closing.done()
         await asyncio.to_thread(workers[0].join, 2)
         assert not workers[0].is_alive()
-        await asyncio.sleep(0.05)
         kinds = [kind for kind, _ in _ORDER]
         assert _ORDER[0] == ("cursor_close", paused[0]), _ORDER
         assert kinds.index("rollback") < kinds.index("close"), _ORDER
