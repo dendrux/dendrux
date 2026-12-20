@@ -503,6 +503,8 @@ async def _start_new_run(
     *,
     before_event: Callable[[], None] | None = None,
 ) -> tuple[Any, LoopNotifier | None]:
+    if lifecycle.registered and lifecycle.manager is not None:
+        lifecycle.manager._bind_cancel_claim(lifecycle.run_id, lifecycle.store, tenant_id=tenant_id)
     if lifecycle.store is not None:
         lifecycle.recorder = _runtime_recorder(
             lifecycle.store, agent, provider, lifecycle.run_id, tenant_id, seeds, guardrails

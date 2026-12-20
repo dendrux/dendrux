@@ -77,13 +77,19 @@ async def test_unavailable_release_handles_setup_failure(
 
 
 async def test_get_result_keeps_recovery_read_strict(store, engine, monkeypatch):
+    from dataclasses import replace
+
     case = await path_case(store, engine, "recovery", ProbeProvider())
     done = await case.invoke()
     assert done.recovery is not None
     monkeypatch.setattr(store, "get_replayed_tool_calls", AsyncMock(side_effect=PersistenceError()))
     with pytest.raises(PersistenceError):
         await case.agent.get_result(case.run_id, tenant_id="tenant")
-    cancelled = await case.agent.cancel_run(case.run_id, tenant_id="tenant")
+    with monkeypatch.context() as legacy:
+        legacy.setattr(store, "capabilities", replace(store.capabilities, scoped_cancel=False))
+        cancelled = await case.agent.cancel_run(case.run_id, tenant_id="tenant")
+    scoped = await case.agent.cancel_run(case.run_id, tenant_id="tenant")
+    assert scoped.status == RunStatus.SUCCESS and scoped.recovery == done.recovery
     assert cancelled.status == RunStatus.SUCCESS and cancelled.recovery is None
 
 

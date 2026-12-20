@@ -616,6 +616,9 @@ def run_stream(
             # wrapper guarantees the loop generator is finalized in this task
             # when the consumer abandons the stream.
             interrupt = agent._task_manager.register_interrupt(run_id)
+            agent._task_manager._bind_cancel_claim(
+                run_id, store, tenant_id=eff_tenant, interrupt=interrupt
+            )
             loop_stream = resolved_loop.run_stream(
                 agent=agent,
                 provider=provider,

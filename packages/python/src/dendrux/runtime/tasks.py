@@ -25,12 +25,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass
+from itertools import islice
 from typing import TYPE_CHECKING, Any, TypeVar
+from weakref import ReferenceType, WeakKeyDictionary, WeakSet, WeakValueDictionary, ref
 
 from dendrux import _codes
+from dendrux.runtime._capabilities import _capability_target
+from dendrux.runtime.state import _ClaimedStateStore, unclaimed_store
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine
+    from collections.abc import Callable, Coroutine
+
+    from dendrux.runtime._scoped_cancel import CancelMark, CancelTenant
+    from dendrux.runtime.state import RunRecord, StateStore
 
 
 logger = logging.getLogger(__name__)
@@ -78,6 +86,128 @@ def _forget_current(tasks: dict[str, asyncio.Task[Any]], run_id: str) -> asyncio
     return task
 
 
+@dataclass(frozen=True)
+class _CancelRegistration:
+    tenant_id: CancelTenant
+    claim_epoch: int
+    owner: ReferenceType[asyncio.Task[Any]]
+    interrupt: asyncio.Event | None
+    manager: ReferenceType[RunTaskManager]
+    store: ReferenceType[object] | None
+
+    def current_manager(self, run_id: str) -> RunTaskManager | None:
+        manager = self.manager()
+        return (
+            manager
+            if manager is not None and manager._cancel_registrations.get(run_id) is self
+            else None
+        )
+
+
+# The key owns no task. Entries only describe process-local interrupt eligibility.
+_CancelKey = tuple[object, str, bool]
+_LIVE_CANCEL_OWNERS: WeakKeyDictionary[
+    asyncio.Task[Any], dict[_CancelKey, _CancelRegistration | None]
+] = WeakKeyDictionary()
+
+
+class _ScopedSignals:
+    """Proofs collected only by one cancellation invocation."""
+
+    def __init__(
+        self, manager: RunTaskManager, store: StateStore | None, *, max_nodes: int = 1
+    ) -> None:
+        self.manager = manager
+        self.store = _capability_target(unclaimed_store(store)) if store is not None else None
+        self.max_nodes = max_nodes
+        self.indexed: WeakSet[asyncio.Task[Any]] = WeakSet()
+        self.peers: dict[str, _CancelRegistration | None] = {}
+        self.matched: WeakKeyDictionary[
+            asyncio.Task[Any], dict[_CancelKey, _CancelRegistration]
+        ] = WeakKeyDictionary()
+
+    def _index_owner(self, owner: asyncio.Task[Any]) -> None:
+        if owner not in self.indexed:
+            self.indexed.add(owner)
+            entries = _LIVE_CANCEL_OWNERS.get(owner, {})
+            room = self.max_nodes - len(self.peers)
+            for (_, peer_id, _), peer in islice(entries.items(), room):
+                self.peers[peer_id] = peer if peer_id not in self.peers else None
+
+    def capture(self, tenant_id: CancelTenant, run_id: str) -> Callable[[CancelMark], None] | None:
+        registration = self.manager._cancel_registrations.get(run_id) or self.peers.get(run_id)
+        if registration is None or registration.tenant_id != tenant_id:
+            return None
+        store = registration.store() if registration.store is not None else None
+        owner = registration.owner()
+        manager = registration.current_manager(run_id)
+        if store is not self.store or owner is None or manager is None or not _local_owner(owner):
+            return None
+        self._index_owner(owner)
+        key = (manager._registry_identity, run_id, registration.interrupt is not None)
+
+        def prove(mark: CancelMark) -> None:
+            if mark.run_id == run_id and mark.claim_epoch == registration.claim_epoch:
+                self._acknowledge(key, registration)
+
+        return prove
+
+    def _acknowledge(self, key: _CancelKey, registration: _CancelRegistration) -> None:
+        owner = registration.owner()
+        if owner is None or not _local_owner(owner):
+            return
+        live = _LIVE_CANCEL_OWNERS.get(owner, {})
+        if live.get(key) is not registration or registration.current_manager(key[1]) is None:
+            return
+        if registration.interrupt is not None:
+            registration.interrupt.set()
+            return
+        matches = self.matched.setdefault(owner, {})
+        matches[key] = registration
+        if len(matches) == len(live) and self._cancel_batch(owner, live, matches):
+            del self.matched[owner]
+
+    def flush(self) -> None:
+        for owner, matches in self.matched.items():
+            if _local_owner(owner) and not self._cancel_batch(
+                owner, _LIVE_CANCEL_OWNERS.get(owner, {}), matches
+            ):
+                _codes.log_code(
+                    logger, _codes.CANCEL_SIGNAL_DEFERRED, run_id=next(iter(matches))[1]
+                )
+        self.matched.clear()
+
+    def _cancel_batch(
+        self,
+        owner: asyncio.Task[Any],
+        live: dict[_CancelKey, _CancelRegistration | None],
+        matches: dict[_CancelKey, _CancelRegistration],
+    ) -> bool:
+        outer = next(iter(live), None)
+        if (
+            outer is None
+            or outer[0] is not self.manager._registry_identity
+            or owner.cancelling()
+            or live.keys() != matches.keys()
+            or any(
+                live[key] is not reg
+                or (manager := reg.current_manager(key[1])) is None
+                or owner in manager._pending
+                for key, reg in matches.items()
+            )
+        ):
+            return False
+        self.manager._pending[owner] = {
+            key[1] for key in matches if key[0] is self.manager._registry_identity
+        }
+        owner.cancel()
+        return True
+
+
+def _local_owner(owner: asyncio.Task[Any]) -> bool:
+    return not owner.done() and owner.get_loop() is asyncio.get_running_loop()
+
+
 class RunTaskManager:
     """Tracks background asyncio.Tasks for agent runs in the current process.
 
@@ -92,6 +222,9 @@ class RunTaskManager:
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         self._interrupts: dict[str, asyncio.Event] = {}
         self._owned: dict[str, asyncio.Task[Any]] = {}
+        self._cancel_registrations: dict[str, _CancelRegistration] = {}
+        self._registry_identity = object()
+        self._stream_owners: WeakValueDictionary[str, asyncio.Task[Any]] = WeakValueDictionary()
         # Runs whose owned task this manager cancelled and that have not yet
         # observed it, per task.
         self._pending: dict[asyncio.Task[Any], set[str]] = {}
@@ -178,7 +311,82 @@ class RunTaskManager:
         """Track the current task as the one executing ``run_id`` (batch run())."""
         task = asyncio.current_task()
         if task is not None:
+            self._cancel_registrations.pop(run_id, None)
             self._owned[run_id] = task
+            self._track_cancel_owner(task, run_id, streaming=False)
+
+    def _track_cancel_owner(self, task: asyncio.Task[Any], run_id: str, *, streaming: bool) -> None:
+        _LIVE_CANCEL_OWNERS.setdefault(task, {})[(self._registry_identity, run_id, streaming)] = (
+            None
+        )
+
+    def _forget_cancel_owner(
+        self, task: asyncio.Task[Any], run_id: str, *, streaming: bool
+    ) -> None:
+        registrations = _LIVE_CANCEL_OWNERS.get(task)
+        if registrations is not None:
+            registrations.pop((self._registry_identity, run_id, streaming), None)
+            if not registrations:
+                del _LIVE_CANCEL_OWNERS[task]
+
+    def _bind_resume_cancel_claim(
+        self,
+        run_id: str,
+        store: StateStore,
+        record: RunRecord | None,
+        *,
+        interrupt: asyncio.Event | None = None,
+    ) -> None:
+        if record is not None:
+            self._bind_cancel_claim(run_id, store, tenant_id=record.tenant_id, interrupt=interrupt)
+
+    def _bind_cancel_claim(
+        self,
+        run_id: str,
+        store: StateStore | None,
+        *,
+        tenant_id: CancelTenant,
+        interrupt: asyncio.Event | None = None,
+    ) -> None:
+        if isinstance(store, _ClaimedStateStore) and store._run_id == run_id:
+            target = _capability_target(unclaimed_store(store))
+            try:
+                store_ref = ref(target)
+            except TypeError:
+                return
+            self._bind_scoped_cancel(
+                run_id,
+                tenant_id=tenant_id,
+                claim_epoch=store.claim_epoch,
+                interrupt=interrupt,
+                store_ref=store_ref,
+            )
+
+    def _bind_scoped_cancel(
+        self,
+        run_id: str,
+        *,
+        tenant_id: CancelTenant,
+        claim_epoch: int,
+        interrupt: asyncio.Event | None = None,
+        store_ref: ReferenceType[object] | None = None,
+    ) -> None:
+        owner = asyncio.current_task()
+        if owner is None:
+            return
+        tracked = (
+            self._owned.get(run_id) is owner
+            if interrupt is None
+            else self._interrupts.get(run_id) is interrupt
+            and self._stream_owners.get(run_id) is owner
+        )
+        if tracked:
+            registration = _CancelRegistration(
+                tenant_id, claim_epoch, ref(owner), interrupt, ref(self), store_ref
+            )
+            self._cancel_registrations[run_id] = registration
+            key = (self._registry_identity, run_id, interrupt is not None)
+            _LIVE_CANCEL_OWNERS.setdefault(owner, {})[key] = registration
 
     def take_interrupt(self, run_id: str) -> tuple[bool, bool]:
         """Consume a pending :meth:`cancel` interrupt for ``run_id``.
@@ -207,9 +415,15 @@ class RunTaskManager:
         received the ``CancelledError`` swallowed it); its cancel request is
         withdrawn so it cannot leak into the caller's later awaits.
         """
+        current = asyncio.current_task()
+        if current is not None:
+            self._forget_cancel_owner(current, run_id, streaming=False)
         task = _forget_current(self._owned, run_id)
         if task is None:
             return
+        registration = self._cancel_registrations.get(run_id)
+        if registration is not None and registration.owner() is task:
+            self._cancel_registrations.pop(run_id, None)
         # A newer claim may already own this run. Pending cancellation still
         # belongs to the old task and must be withdrawn from that task only.
         pending = self._pending.get(task)
@@ -230,11 +444,23 @@ class RunTaskManager:
         if signal is None:
             signal = asyncio.Event()
             self._interrupts[run_id] = signal
+            try:
+                owner = asyncio.current_task()
+            except RuntimeError:
+                # An event can also be allocated outside an active event loop.
+                owner = None
+            if owner is not None:
+                self._stream_owners[run_id] = owner
+                self._track_cancel_owner(owner, run_id, streaming=True)
         return signal
 
     def release_interrupt(self, run_id: str) -> None:
         """Forget the interrupt signal for ``run_id``. No-op if unknown."""
+        owner = self._stream_owners.pop(run_id, None)
+        if owner is not None:
+            self._forget_cancel_owner(owner, run_id, streaming=True)
         self._interrupts.pop(run_id, None)
+        self._cancel_registrations.pop(run_id, None)
 
     def has_interrupt(self, run_id: str) -> bool:
         """Return True if a streamed run's interrupt is registered here."""

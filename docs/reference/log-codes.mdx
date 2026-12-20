@@ -218,6 +218,7 @@ Missing or invalid codes remain unset. Category and HTTP status remain independe
 
 | Code | Level | Fields | Fires when | Do |
 | --- | --- | --- | --- | --- |
+| `cancel_signal_deferred` | DEBUG | `code`, `kind`, `run_id`, `tenant_id` | The local cancellation signal was deferred because task ownership was shared or unverified. | The owner observes the durable cancellation request at its next checkpoint. |
 | `db_cancel_converted` | WARNING | `code`, `kind`, `run_id`, `tenant_id` | A database driver replaces a cancellation requested during the current operation. | Cancellation continues; session cleanup owns rollback and close. |
 | `db_close_abandoned` | WARNING | `code`, `kind`, `run_id`, `tenant_id`, `timeout_s` | A database close is still running a bounded time after its caller was cancelled. | Inspect the database driver; the close keeps running in the background. |
 | `follow_capacity` | WARNING | `code`, `kind`, `limit`, `run_id`, `tenant_id` | The process follower cap is reached. | Reduce followers or raise the configured cap. |

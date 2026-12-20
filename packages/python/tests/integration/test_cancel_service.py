@@ -30,7 +30,12 @@ async def cancel(store: Any, run_id: str, signalled: list[str], **kwargs: Any) -
 
 
 @pytest.mark.parametrize("paused", [True, False])
-async def test_requested_run_is_signalled_once_after_success(store: Any, paused: bool) -> None:
+async def test_requested_run_is_signalled_once_after_success(
+    store: Any, monkeypatch: Any, paused: bool
+) -> None:
+    from dataclasses import replace
+
+    monkeypatch.setattr(store, "capabilities", replace(store.capabilities, scoped_cancel=False))
     root, _ = await seed(store, paused=paused)
     signalled: list[str] = []
     result = await cancel(store, root, signalled)
@@ -51,6 +56,9 @@ async def test_terminal_run_is_not_signalled(store: Any) -> None:
 async def test_committed_request_is_signalled_once_when_cancel_fails(
     store: Any, monkeypatch: Any, failure: str
 ) -> None:
+    from dataclasses import replace
+
+    monkeypatch.setattr(store, "capabilities", replace(store.capabilities, scoped_cancel=False))
     root, _ = await seed(store, paused=failure == "finalize_with_event")
     original, calls = getattr(store, failure), 0
 

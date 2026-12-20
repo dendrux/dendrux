@@ -25,7 +25,12 @@ async def _only(store, parent=None):
 
 @pytest.mark.parametrize("engine", ["sqlite_file", "postgres"], indirect=True)
 @pytest.mark.parametrize("cascade", [False, True])
-async def test_cancel_child_leaves_same_task_parent_running(store, cascade):
+@pytest.mark.parametrize("scoped", [False, True], ids=["legacy", "scoped"])
+async def test_cancel_child_leaves_same_task_parent_running(store, monkeypatch, cascade, scoped):
+    from dataclasses import replace
+
+    if not scoped:
+        monkeypatch.setattr(store, "capabilities", replace(store.capabilities, scoped_cancel=False))
     holder = {}
 
     @tool()
@@ -35,7 +40,7 @@ async def test_cancel_child_leaves_same_task_parent_running(store, cascade):
     llm = ScriptedLLM(
         [
             tool_call("delegate", pid="p1"),
-            LLMResponse(text="child"),
+            tool_call("delegate", pid="p2") if scoped else LLMResponse(text="child"),
             LLMResponse(text="parent done"),
         ],
         gate_at=1,
@@ -48,8 +53,17 @@ async def test_cancel_child_leaves_same_task_parent_running(store, cascade):
     await wait_for_gate(llm.entered, task=task)
     parent_id = await _only(store)
     child_id = await _only(store, parent=parent_id)
-    await agent.cancel_run(child_id, cascade=cascade)
-    result = await asyncio.wait_for(task, 5)
+    try:
+        await agent.cancel_run(child_id, cascade=cascade)
+        if scoped:
+            assert await store.is_cancel_requested(child_id)
+            assert not await store.is_cancel_requested(parent_id)
+            assert not task.cancelling() and not llm.cancelled
+            llm.gate.set()
+        result = await asyncio.wait_for(task, 5)
+    finally:
+        llm.gate.set()
+        await asyncio.gather(task, return_exceptions=True)
     print("parent status:", result.status, "child:", (await store.get_run(child_id)).status)
     assert (await store.get_run(child_id)).status == "cancelled"
     assert result.status == RunStatus.SUCCESS, f"parent ended {result.status}"

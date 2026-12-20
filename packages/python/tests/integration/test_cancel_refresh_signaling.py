@@ -1,6 +1,8 @@
 """A committed cancellation request must signal local work even if its response fails."""
 
 import asyncio
+from dataclasses import replace
+from functools import wraps
 from unittest.mock import Mock
 
 import pytest
@@ -40,32 +42,27 @@ async def test_cancel_response_failure_still_interrupts_tool(store, monkeypatch,
     try:
         await wait_for_gate(entered, task=task)
         run_id = (await store.list_runs())[0].id
-        signal = Mock(wraps=agent._task_manager.cancel)
+        signal = Mock(wraps=task.cancel)
         requested = []
         method = {
-            "refresh": "get_run",
-            "transition": "finalize_with_event",
-            "frontier": "get_children_page",
+            "refresh": "get_scoped_cancel_result",
+            "transition": "settle_scoped_cancel_pause",
+            "frontier": "get_scoped_cancel_children_page",
         }[failure]
         original = getattr(store, method)
-        calls = 0
 
+        @wraps(original)
         async def fail_response(*args, **kwargs):
-            nonlocal calls
-            calls += 1
-            if calls == (2 if failure == "refresh" else 1):
-                requested.append((await store.get_run_control(run_id)).cancel_requested)
-                raise PersistenceError()
-            return await original(*args, **kwargs)
+            requested.append((await store.get_run_control(run_id)).cancel_requested)
+            raise PersistenceError()
 
         with monkeypatch.context() as patcher:
-            patcher.setattr(agent._task_manager, "cancel", signal)
+            patcher.setattr(task, "cancel", signal)
             patcher.setattr(store, method, fail_response)
             with pytest.raises(PersistenceError):
                 await agent.cancel_run(run_id, tenant_id="tenant", cascade=failure == "frontier")
-        if failure != "frontier":
-            assert requested == [True]
-        signal.assert_called_once_with(run_id)
+        assert requested == [True]
+        signal.assert_called_once_with()
         await wait_for_gate(cancelled, task=task)
         assert (await asyncio.wait_for(task, 10)).status == RunStatus.CANCELLED
     finally:
@@ -78,6 +75,7 @@ async def test_legacy_cascade_signals_completed_children_when_later_child_fails(
 
     agent = Agent(name="cascade", prompt="p", state_store=store, strict_tenancy=False)
     await store.create_run("root", agent.name, tenant_id="tenant")
+    monkeypatch.setattr(store, "capabilities", replace(store.capabilities, scoped_cancel=False))
     monkeypatch.setattr(store, "mark_cancel_requested", None)
     monkeypatch.setattr(_managed_cancel, "mark_subtree", _levels)
     attempted, signalled = [], []

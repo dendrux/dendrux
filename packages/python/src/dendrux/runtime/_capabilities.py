@@ -246,7 +246,9 @@ def waiting_filter_reader(store: Any) -> Callable[..., Awaitable[str | None]] | 
     return cast("Callable[..., Awaitable[str | None]]", store.get_waiting_for)
 
 
-def scoped_cancel_store(store: StateStore) -> ScopedCancelStore | None:
+def scoped_cancel_store(
+    store: StateStore, *, run_id: str | None = None
+) -> ScopedCancelStore | None:
     """Validate the declaration on the underlying store and keep its call wrapper."""
     target = unclaimed_store(store)
     if target is None or not capabilities(target).scoped_cancel:
@@ -257,7 +259,7 @@ def scoped_cancel_store(store: StateStore) -> ScopedCancelStore | None:
         inspect.getattr_static(adapter, method, absent) is absent
         for method in _SCOPED_CANCEL_REQUIREMENTS
     ):
-        _codes.log_code(logger, _codes.SCOPED_CANCEL_LEGACY, run_id=None)
+        _codes.log_code(logger, _codes.SCOPED_CANCEL_LEGACY, run_id=run_id)
         return None
     for method, keywords in _SCOPED_CANCEL_REQUIREMENTS.items():
         _check_method(adapter, "scoped_cancel", method, keywords)

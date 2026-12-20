@@ -146,21 +146,38 @@ async def test_repeat_terminal_cancel_finishes_truncated_walk(store: Any) -> Non
     assert {r["run_id"] for r in again.meta["cascade"]} == {root, child, leaf}
 
 
-async def test_repeat_cancel_after_interrupted_mark(store: Any, monkeypatch: Any) -> None:
-    root, child, leaf = await chain(store)
-    original = store.mark_cancel_requested
+@pytest.mark.parametrize("scoped", [True, False], ids=["scoped", "legacy-forwarding"])
+async def test_repeat_cancel_after_interrupted_mark(
+    store: Any, monkeypatch: Any, scoped: bool
+) -> None:
+    class ForwardingStore:
+        capabilities = None
 
-    async def interrupted(ids: Any, **kwargs: Any) -> int:
-        await original(ids, **kwargs)
+        def __getattr__(self, method: str) -> Any:
+            return getattr(store, method)
+
+    if scoped:
+        root, child, leaf = await chain(store)
+        target, method = store, "mark_scoped_cancel_requested"
+    else:
+        root, child, leaf = generate_ulid(), generate_ulid(), generate_ulid()
+        for run_id, parent in ((root, None), (child, root), (leaf, child)):
+            await store.create_run(run_id, "legacy", parent_run_id=parent, tenant_id=TENANT)
+            await store.finalize_run(run_id, status="paused")
+        target, method = ForwardingStore(), "mark_cancel_requested"
+    original = getattr(target, method)
+
+    async def interrupted(ids: Any, *, tenant_id: str | None) -> None:
+        await original(ids, tenant_id=tenant_id)
         raise OSError("interrupted")
 
     with monkeypatch.context() as patch:
-        patch.setattr(store, "mark_cancel_requested", interrupted)
+        patch.setattr(target, method, interrupted)
         with pytest.raises(OSError):
-            await controller(store).cancel_run(root)
+            await controller(target).cancel_run(root, cascade=not scoped)
     assert (await store.get_run(root)).cancel_requested
     assert not (await store.get_run(child)).cancel_requested
-    await controller(store).cancel_run(root)
+    await controller(target).cancel_run(root, cascade=not scoped)
     assert [(await store.get_run(r)).status for r in (root, child, leaf)] == ["cancelled"] * 3
 
 

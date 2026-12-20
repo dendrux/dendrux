@@ -342,11 +342,15 @@ class TestCancelRun:
         """A tracked in-process task gets cancelled and the run is CAS-finalized."""
         import asyncio
 
+        from dendrux.runtime.state import claimed_store
+
         tc = ToolCall(name="read_range", params={"sheet": "S1"}, provider_tool_call_id="t1")
         llm = MockLLM([LLMResponse(tool_calls=[tc])])
         agent = _client_tool_agent(llm, db_store)
         paused = await agent.run("read")
         run_id = paused.run_id
+        record = await db_store.get_run(run_id)
+        owned = claimed_store(db_store, run_id, record.claim_epoch)
 
         # Simulate a long-running resume by parking a sleeper task into the
         # agent's task manager at the same key cancel_run() will check.
@@ -354,6 +358,7 @@ class TestCancelRun:
 
         async def fake_resume() -> None:
             agent._task_manager.register_current(run_id)
+            agent._task_manager._bind_cancel_claim(run_id, owned, tenant_id=record.tenant_id)
             try:
                 await asyncio.sleep(10)
             except asyncio.CancelledError:

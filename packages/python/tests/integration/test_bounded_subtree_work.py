@@ -86,6 +86,9 @@ async def test_budget_rollup_fails_closed_at_traversal_bound(store, engine, capl
 
 
 async def test_cascade_signals_pages_before_reading_next_page(store, engine, monkeypatch):
+    from dataclasses import replace
+
+    monkeypatch.setattr(store, "capabilities", replace(store.capabilities, scoped_cancel=False))
     await seed_tree(store)
     agent = Agent(strict_tenancy=False, prompt="p", state_store=store)
     pages = []
