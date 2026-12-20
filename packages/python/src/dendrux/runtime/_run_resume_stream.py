@@ -149,6 +149,7 @@ async def _stream_resume_state(
     stream_results: list[ToolResult] | None,
     results_prepared: bool,
     stream_context: StreamContext,
+    shared: dict[str, Any] | None = None,
 ) -> tuple[Any, _run_contracts._PauseReads, Any, PauseState, bool, list[ToolResult] | None]:
     skill_session = await _skills.continuation(agent, store, run_id)
     stream_context.set_session(skill_session)
@@ -171,6 +172,9 @@ async def _stream_resume_state(
         None,
         streaming=True,
     )
+    # Fallback when no caller injected it: chosen as soon as the record is known.
+    if shared is not None and shared.get("failures") is None:
+        shared["failures"] = await _run_start.failures_for(store, run_record)
 
     if stream_results is not None:
         _submit.validate_result_names(run_id, pause_state, stream_results)
@@ -218,6 +222,9 @@ async def _stream_resume_claim(
     from dendrux.types import RunResult
 
     if claimed is not None:
+        # Fallback: chosen from the checkpoint in hand, before any fallible rebuild or stop check.
+        if shared.get("failures") is None:
+            shared["failures"] = _run_start.failures_from_header(claimed.loop_state)
         owned, record, reads, rebuilt = await _stream_claimed_state(
             agent, store, run_id, claimed, stream_context
         )
@@ -236,6 +243,7 @@ async def _stream_resume_claim(
         stream_results,
         results_prepared,
         stream_context,
+        shared,
     )
     # 4. Determine expected status and claim
     expected = _resume_expected_status(stream_results, user_input)
@@ -405,7 +413,8 @@ async def _finish_stream_resume_failure(
     exc: Exception,
 ) -> RunStatus:
     if store is not None and _stream_resume_started(_shared):
-        await _run_start._persist_run_failure(store, run_id, exc, safe_event=True)
+        failures = _shared.get("failures") or _run_start.ROOT_FAILURES
+        await failures.persist(store, run_id, exc, safe_event=True)
     try:
         if err_ctx is not None:
             await _hooks.record_run_failed(err_ctx.recorder, run_id, exc)
@@ -513,7 +522,7 @@ async def _resume_error_event(
         and (isinstance(exc, (GovernanceMismatchError, SkillContinuityError)) or exc is images)
     ):
         return await on_definition_refusal(exc)
-    error = _run_errors._safe_error(exc)
+    error = (shared.get("failures") or _run_start.ROOT_FAILURES).error_text(exc)
     result = RunResult(
         run_id=run_id,
         status=status,
@@ -541,6 +550,7 @@ def resume_stream(
     _tenant_explicit: bool | None = None,
     _on_definition_refusal: Callable[[Exception], Awaitable[RunEvent]] | None = None,
     _claimed: ClaimResult | None = None,
+    _failures: _run_start.FailureHandling | None = None,
 ) -> RunStream:
     """Stream a resumed run as RunEvents, returning a RunStream.
 
@@ -550,6 +560,10 @@ def resume_stream(
     ``_claimed`` (internal, 0.7): continue a run this caller already owns
     (a managed parent claimed for adoption) from its checkpoint, exactly as
     reclaim's continuation does, instead of loading a pause and claiming it.
+
+    ``_failures`` (internal, 0.8.1): the failure handling a managed caller already knows
+    for this run (a child's); in force before any setup step can fail. Omitted, it is
+    chosen from the run's managed header once the run is read.
 
     Execution exceptions yield RUN_ERROR events. Before consumption or work,
     cleanup can release the claim; the result reports the observed status and
@@ -566,7 +580,7 @@ def resume_stream(
     input_items: tuple[Any, ...] = ()
     if user_input is not None:
         user_input, input_items = _chat.split_user_content(user_input)
-    _shared: dict[str, Any] = {"state_store": state_store, "ctx": None}
+    _shared: dict[str, Any] = {"state_store": state_store, "ctx": None, "failures": _failures}
 
     mcp_meta: dict[str, Any] = {}
 

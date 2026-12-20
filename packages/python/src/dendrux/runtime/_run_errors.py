@@ -52,6 +52,25 @@ def _nonprovider_error(exc: Exception) -> str:
     return PersistenceError.safe_message if _database_failure_in(exc) else str(exc)
 
 
+def _safe_child_error(exc: Exception) -> str:
+    """Text for a managed child's failure: provider and persistence templates, else a kind.
+
+    Built only from the exception's class name and safe fields. It never reads
+    ``str(exc)``, so an exception whose ``__str__`` raises cannot break persistence.
+    """
+    info = _provider_error_info(exc)
+    return info.safe_message if info else f"{type(exc).__name__}: managed child failed"
+
+
+def _child_error_payload(exc: Exception) -> dict[str, Any]:
+    info = _provider_error_info(exc)
+    return {
+        "error": _safe_child_error(exc)[:ERROR_TEXT_CHARS],
+        **({"error_info": info.to_dict()} if info else {}),
+        **_database_error_code(exc),
+    }
+
+
 def _error_payload(exc: Exception) -> dict[str, Any]:
     info = _provider_error_info(exc)
     return {

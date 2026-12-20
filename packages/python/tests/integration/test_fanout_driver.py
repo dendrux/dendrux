@@ -931,7 +931,10 @@ async def test_callback_error_storage_matches_single_child(store, monkeypatch, c
             assert sum(effects.counts().provider.values()) == 2
         assert record.status == "error"
         events = await store.get_run_events(record.id)
-        assert record.error == str(error)
+        # A managed child stores its failure kind; the parent (preparation) keeps the text.
+        assert record.error == (
+            str(error) if where == "preparation" else "ValueError: managed child failed"
+        )
         assert events
         assert "SENTINEL" not in caplog.text
     finally:
@@ -1847,7 +1850,7 @@ async def test_child_failure_uses_the_same_durable_error_at_each_width(store, wi
         assert result.status == RunStatus.SUCCESS
         for provider in providers:
             child = await store.get_run(provider.complete_contexts[0].run_id)
-            assert child.status == "error" and child.error == "child execution failed"
+            assert child.status == "error" and child.error == "ValueError: managed child failed"
     finally:
         await parent.close()
         for child in children:

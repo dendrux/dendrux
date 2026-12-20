@@ -356,7 +356,10 @@ async def _run_once(
         mcp_meta: dict[str, Any] = {}
         result: RunResult | None = None
         lifecycle = _run_start._RunLifecycle(
-            run_id, state_store, getattr(agent, "_task_manager", None)
+            run_id,
+            state_store,
+            getattr(agent, "_task_manager", None),
+            failures=_run_start.entry_failures(invocation),
         )
 
         seed_kwargs: dict[str, Any] = {}
@@ -595,6 +598,7 @@ async def _run_preclaimed(frame: _PreclaimedChild, notifier: LoopNotifier | None
         claimed_store(branch.store, branch.child_run_id, claim),
         branch.child._task_manager,
         owned=True,
+        failures=_run_start.entry_failures(branch),
     )
     if lifecycle.manager is not None:
         lifecycle.manager.register_current(branch.child_run_id)
