@@ -102,6 +102,7 @@ class StoreCapabilities:
     managed_subagents: bool = False  # Internal (0.7): ``bind_managed_child``.
     managed_fanout: bool = False  # Internal (0.8): ``bind_managed_children`` (2..32 children).
     waiting_filter: bool = False
+    scoped_cancel: bool = False
 
 
 @dataclass(frozen=True)

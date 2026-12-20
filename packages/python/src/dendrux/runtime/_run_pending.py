@@ -8,6 +8,7 @@ from dendrux import _codes
 from dendrux._lifecycle import PAUSE_STATUSES as _PAUSE_STATUSES
 from dendrux._meta_keys import STOP_REASON_META_KEY as STOP_REASON_META_KEY
 from dendrux.runtime import _run_errors
+from dendrux.runtime._bounds import CONTROL_EVENT_LIMIT
 from dendrux.runtime._pending import _PendingReader as _PendingReader
 from dendrux.runtime._pending import facing_status
 from dendrux.runtime._run_errors import logger
@@ -31,8 +32,8 @@ if TYPE_CHECKING:
     from dendrux.runtime.state import RunRecord, StateStore, TenantScope
     from dendrux.types import RunResult
 
-_CONTROL_EVENT_LIMIT = 100
 
+_CONTROL_EVENT_LIMIT = CONTROL_EVENT_LIMIT
 _STOP_REASONS = frozenset(get_args(StopReason))
 
 

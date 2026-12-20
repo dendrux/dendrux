@@ -19,6 +19,8 @@ if TYPE_CHECKING:
 class SQLiteStateStore(SQLStateStore):
     """SQLite state store, scoped to one process or one shared filesystem host."""
 
+    capabilities = replace(SQLStateStore.capabilities, scoped_cancel=True)
+
     dialect_names = ("sqlite",)
     supports_update_returning = True
     supports_insert_returning = True

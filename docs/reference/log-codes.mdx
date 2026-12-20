@@ -229,6 +229,7 @@ Missing or invalid codes remain unset. Category and HTTP status remain independe
 | `note_cap_unenforced` | WARNING | `code`, `kind`, `run_id`, `tenant_id` | A custom store cannot enforce the note cap. | Implement bounded note writes in the custom store. |
 | `note_limit` | WARNING | `code`, `kind`, `limit`, `run_id`, `tenant_id` | A run reaches the note cap. | Consume notes or raise the configured cap. |
 | `persistence_error` | WARNING | `code`, `kind`, `run_id`, `tenant_id` | A durable operation fails. | Restore store connectivity and inspect the run result. |
+| `scoped_cancel_legacy` | WARNING | `code`, `kind`, `run_id`, `tenant_id` | The store copied a scoped cancellation declaration without its methods. | Implement scoped cancellation or explicitly disable the capability. |
 | `shared_engine_loop_closed` | WARNING | `code`, `kind`, `run_id`, `tenant_id` | A pooled engine belongs to a closed event loop. | Use an engine owned by the current loop. |
 | `store_capability` | WARNING | `code`, `kind`, `run_id`, `tenant_id` | A declared store capability has an incompatible method. | Implement the frozen store contract. |
 | `store_outcome_unknown` | WARNING | `code`, `kind`, `run_id`, `tenant_id` | A commit acknowledgement is lost and the operation outcome cannot be proven. | Inspect persisted state before attempting the operation again. |

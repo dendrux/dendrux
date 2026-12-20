@@ -128,6 +128,8 @@ def _binds_over_limit(exc: BaseException, limit: int) -> bool:
 class MySQLStateStore(SQLStateStore):
     """InnoDB store requiring READ COMMITTED and NO PAD identifier collations."""
 
+    capabilities = replace(SQLStateStore.capabilities, scoped_cancel=True)
+
     dialect_names = ("mysql", "mariadb")
     supports_update_returning = False
     supports_insert_returning = False

@@ -25,6 +25,8 @@ class PostgresStateStore(SQLStateStore):
 
     _note_lock_requires_scope_precheck = True
 
+    capabilities = replace(SQLStateStore.capabilities, scoped_cancel=True)
+
     dialect_names = ("postgresql",)
     supports_update_returning = True
     supports_insert_returning = True

@@ -272,7 +272,8 @@ def test_declared_fanout_needs_managed_use(narrowed: str | None) -> None:
 def test_fanout_appears_in_the_report_label_only_when_capable(pytester: Pytester) -> None:
     intact = run_slice(pytester, NONE, "test_fanout_support_reads_the_declaration")
     label = intact.stdout.str().split("capabilities=")[1].split(")")[0]
-    assert label.endswith("managed_subagents,managed_fanout")
+    advertised = label.split(",")
+    assert advertised.index("managed_fanout") == advertised.index("managed_subagents") + 1
 
 
 def test_managed_sweep_contract_passes_on_intact_store(pytester: Pytester) -> None:

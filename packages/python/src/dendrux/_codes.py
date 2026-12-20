@@ -158,6 +158,7 @@ _ENUMS = {
             "exclusive",
             "skill_mismatch",
             "store_capability",
+            "scoped_cancel_legacy",
         ]
     ),
     "managed_reason": frozenset(
@@ -1167,6 +1168,14 @@ STORE_CAPABILITY = Code(
     _BASE_FIELDS | frozenset([]),
     "A declared store capability has an incompatible method.",
     "Implement the frozen store contract.",
+)
+SCOPED_CANCEL_LEGACY = Code(
+    "scoped_cancel_legacy",
+    logging.WARNING,
+    "store",
+    _BASE_FIELDS,
+    "The store copied a scoped cancellation declaration without its methods.",
+    "Implement scoped cancellation or explicitly disable the capability.",
 )
 STORE_STATEMENT_LIMIT = Code(
     "store_statement_limit",
@@ -2287,6 +2296,7 @@ REGISTRY = MappingProxyType(
             PAUSE_FORMAT_UNSUPPORTED,
             PAUSE_SUMMARY_TRUNCATED,
             STORE_CAPABILITY,
+            SCOPED_CANCEL_LEGACY,
             STORE_STATEMENT_LIMIT,
             SKILLS_SESSION_UNKNOWN,
             ACTIVATION_CONFLICT,

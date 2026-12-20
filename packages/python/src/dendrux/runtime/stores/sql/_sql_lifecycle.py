@@ -5,11 +5,19 @@ from __future__ import annotations
 import datetime as _dt
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import and_, select, true
+from sqlalchemy import ColumnElement, and_, case, literal, select, update
 
 import dendrux.runtime.state as _state
-from dendrux._lifecycle import STORAGE_FORMAT_CHECKPOINTED
+from dendrux._lifecycle import (
+    PAUSE_STATUS_VALUES,
+    STORAGE_FORMAT_CHECKPOINTED,
+    CancelReason,
+    StoredEventType,
+)
 from dendrux._meta_keys import ERROR_INFO_META_KEY
+from dendrux.db.models import AgentRun
+from dendrux.runtime._bounds import MAX_SMALL_PAGE
+from dendrux.runtime._scoped_cancel import CancelMark, check_cancel_tenant
 from dendrux.runtime.durability import retry_transient_db
 from dendrux.runtime.state import (
     _TERMINAL_STATUS_VALUES,
@@ -33,6 +41,7 @@ if TYPE_CHECKING:
 
     from sqlalchemy.ext.asyncio import AsyncSession
 
+    from dendrux.runtime._scoped_cancel import CancelTenant
     from dendrux.types import UsageStats
 
 
@@ -51,10 +60,6 @@ class _SqlLifecycle(_SqlEvidence, ManagedReads):
 
     async def mark_cancel_requested(self, run_ids: Sequence[str], *, tenant_id: TenantScope) -> int:
         """Mark a frontier in one statement before scanning its children."""
-        from sqlalchemy import update
-
-        from dendrux.db.models import AgentRun
-
         if not run_ids:
             return 0
 
@@ -80,6 +85,85 @@ class _SqlLifecycle(_SqlEvidence, ManagedReads):
             _attempt,
             label="mark_cancel_requested",
             run_id=run_ids[0],
+            classify=self.classify_db_error,
+            _raw_driver_errors=True,
+        )
+
+    async def mark_scoped_cancel_requested(
+        self, run_ids: Sequence[str], *, tenant_id: CancelTenant
+    ) -> tuple[CancelMark, ...]:
+        """Mark a bounded scoped frontier and return its exact durable members."""
+        check_cancel_tenant(tenant_id)
+        if len(run_ids) > MAX_SMALL_PAGE:
+            raise ValueError("cancel frontier exceeds the maximum page size")
+        ordered_ids = tuple(dict.fromkeys(run_ids))
+        if not ordered_ids:
+            return ()
+
+        async def _attempt() -> tuple[CancelMark, ...]:
+            async with self._session_factory() as session:
+                updated = await self._update_many_rows(
+                    session,
+                    table=AgentRun.__table__,
+                    predicate=and_(
+                        self._frontier_predicate(AgentRun.id, ordered_ids),
+                        AgentRun.tenant_id.is_not_distinct_from(tenant_id),
+                        AgentRun.status.notin_(_TERMINAL_STATUS_VALUES),
+                    ),
+                    values={"cancel_requested": True},
+                    returning=[AgentRun.id, AgentRun.claim_epoch],
+                    page_size=len(ordered_ids),
+                )
+                epochs = {row["id"]: row["claim_epoch"] for row in updated.rows}
+                marks = tuple(
+                    CancelMark(run_id, epochs[run_id]) for run_id in ordered_ids if run_id in epochs
+                )
+                self._mark_announce(session, tuple(mark.run_id for mark in marks))
+                await self._write_tx(session)
+                return marks
+
+        return await retry_transient_db(
+            _attempt,
+            label="mark_scoped_cancel_requested",
+            run_id=ordered_ids[0],
+            classify=self.classify_db_error,
+            _raw_driver_errors=True,
+        )
+
+    async def settle_scoped_cancel_pause(self, run_id: str, *, tenant_id: CancelTenant) -> bool:
+        """Finalize a marked paused run and write its terminal event atomically."""
+        check_cancel_tenant(tenant_id)
+
+        async def _attempt() -> bool:
+            async with self._session_factory() as session:
+                won = await self._cas_finalize(
+                    session,
+                    run_id,
+                    status=RunStatus.CANCELLED.value,
+                    allowed_current_statuses=list(PAUSE_STATUS_VALUES),
+                    answer=None,
+                    error=None,
+                    iteration_count=None,
+                    total_usage=None,
+                    pii_mapping=None,
+                    scoped_cancel_owner=AgentRun.tenant_id.is_not_distinct_from(tenant_id),
+                )
+                if not won:
+                    return False
+                await _state._insert_event_locked(
+                    session,
+                    run_id,
+                    StoredEventType.RUN_CANCELLED.value,
+                    {"reason": CancelReason.CANCEL_REQUESTED.value},
+                )
+                self._mark_announce(session, (run_id,))
+                await self._write_tx(session)
+                return True
+
+        return await retry_transient_db(
+            _attempt,
+            label="settle_scoped_cancel_pause",
+            run_id=run_id,
             classify=self.classify_db_error,
             _raw_driver_errors=True,
         )
@@ -327,11 +411,8 @@ class _SqlLifecycle(_SqlEvidence, ManagedReads):
         pii_mapping: dict[str, str] | None,
         failure_reason: str | None = None,
         claim_epoch: int | None = None,
+        scoped_cancel_owner: ColumnElement[bool] | None = None,
     ) -> bool:
-        from sqlalchemy import case, literal, update
-
-        from dendrux.db.models import AgentRun
-
         # updated_at is filled by the model's onupdate hook (Python aware-UTC).
         values: dict[str, Any] = {
             **_sql_support._status_values(status),
@@ -340,26 +421,14 @@ class _SqlLifecycle(_SqlEvidence, ManagedReads):
             "cancel_requested": False,
             "pause_requested": False,
         }
-        finalized_state = self.json_patch_expr(
-            AgentRun.loop_state, SetFields({"phase": "finalizing"})
-        )
-        if finalized_state is None:
-            if not self.supports_row_locks:
-                await session.execute(
-                    update(AgentRun)
-                    .where(AgentRun.id == run_id)
-                    .ordered_values(*self._reservation_values(AgentRun.__table__))
-                )
-            current_state = await session.scalar(
-                self.lock_clause(select(AgentRun.loop_state).where(AgentRun.id == run_id), "update")
-            )
-            finalized_state = literal(
-                {**(current_state or {}), "phase": "finalizing"}, type_=AgentRun.loop_state.type
-            )
-        values["loop_state"] = case(
-            (AgentRun.storage_format == STORAGE_FORMAT_CHECKPOINTED, finalized_state),
-            else_=AgentRun.loop_state,
-        )
+        predicate: ColumnElement[bool] = AgentRun.status.in_(allowed_current_statuses)
+        if claim_epoch is not None:
+            predicate = and_(predicate, AgentRun.claim_epoch == claim_epoch)
+        read_predicate: ColumnElement[bool] = AgentRun.id == run_id
+        if scoped_cancel_owner is not None:
+            predicate = and_(predicate, scoped_cancel_owner, AgentRun.cancel_requested.is_(True))
+            read_predicate = and_(read_predicate, scoped_cancel_owner)
+        values["loop_state"] = await self._finalizing_loop_state(session, read_predicate)
         values.update(
             await _sql_support._final_output_values(
                 session,
@@ -374,11 +443,7 @@ class _SqlLifecycle(_SqlEvidence, ManagedReads):
         )
 
         self._remember_run_values(session, run_id, values)
-        stmt = update(AgentRun).where(
-            AgentRun.id == run_id, AgentRun.status.in_(allowed_current_statuses)
-        )
-        if claim_epoch is not None:
-            stmt = stmt.where(AgentRun.claim_epoch == claim_epoch)
+        stmt = update(AgentRun).where(AgentRun.id == run_id, predicate)
         capture = _finalized_run_read.get()
         if capture is not None and capture[0] is self and capture[1] == run_id:
             row = (
@@ -386,10 +451,7 @@ class _SqlLifecycle(_SqlEvidence, ManagedReads):
                     session,
                     table=AgentRun.__table__,
                     pk=(run_id,),
-                    predicate=and_(
-                        AgentRun.status.in_(allowed_current_statuses),
-                        AgentRun.claim_epoch == claim_epoch if claim_epoch is not None else true(),
-                    ),
+                    predicate=predicate,
                     values=values,
                     returning=[
                         AgentRun.id,
@@ -413,6 +475,30 @@ class _SqlLifecycle(_SqlEvidence, ManagedReads):
             stmt.ordered_values(*self._ordered(AgentRun.__table__, dict(**values)))
         )
         return bool(result.rowcount and result.rowcount > 0)
+
+    async def _finalizing_loop_state(
+        self, session: AsyncSession, read_predicate: ColumnElement[bool]
+    ) -> ColumnElement[Any]:
+        finalized_state = self.json_patch_expr(
+            AgentRun.loop_state, SetFields({"phase": "finalizing"})
+        )
+        if finalized_state is None:
+            if not self.supports_row_locks:
+                await session.execute(
+                    update(AgentRun)
+                    .where(read_predicate)
+                    .ordered_values(*self._reservation_values(AgentRun.__table__))
+                )
+            current_state = await session.scalar(
+                self.lock_clause(select(AgentRun.loop_state).where(read_predicate), "update")
+            )
+            finalized_state = literal(
+                {**(current_state or {}), "phase": "finalizing"}, type_=AgentRun.loop_state.type
+            )
+        return case(
+            (AgentRun.storage_format == STORAGE_FORMAT_CHECKPOINTED, finalized_state),
+            else_=AgentRun.loop_state,
+        )
 
     async def request_cancel(self, run_id: str) -> bool:
         """Set ``cancel_requested=True`` on a non-terminal run.
