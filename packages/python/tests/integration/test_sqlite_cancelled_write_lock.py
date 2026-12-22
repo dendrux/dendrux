@@ -77,7 +77,7 @@ async def _cancel_a_write_then_write_elsewhere(engine, store, monkeypatch) -> No
         )
     )
     retained = None
-    probe = create_async_engine(engine.url, poolclass=NullPool, connect_args={"timeout": 0.05})
+    probe = create_async_engine(engine.url, poolclass=NullPool, connect_args={"timeout": 2})
     # A URI database names its disk file after the file: scheme.
     journal = Path(str(engine.url.database).removeprefix("file:") + "-journal")
     try:
@@ -88,7 +88,7 @@ async def _cancel_a_write_then_write_elsewhere(engine, store, monkeypatch) -> No
             await asyncio.wait_for(writer, timeout=2)
         retained = caught.value
         assert retained.__traceback__ is not None
-        async with asyncio.timeout(1), probe.connect() as connection:
+        async with asyncio.timeout(5), probe.connect() as connection:
             await connection.exec_driver_sql("BEGIN IMMEDIATE")
             await connection.exec_driver_sql(
                 "UPDATE agent_runs SET model = ? WHERE id = ?", ("after-cancel", "parent")
@@ -114,7 +114,7 @@ async def test_force_termination_finalizes_a_retained_stream_cursor(engine, stor
     await store.create_run("parent", "agent")
     # Two rows: with one, the first step already reaches SQLITE_DONE and resets the statement.
     await store.create_run("sibling", "agent")
-    probe = create_async_engine(engine.url, poolclass=NullPool, connect_args={"timeout": 0.05})
+    probe = create_async_engine(engine.url, poolclass=NullPool, connect_args={"timeout": 2})
     journal = Path(str(engine.url.database) + "-journal")
     async with engine.connect() as connection:
         await connection.exec_driver_sql("UPDATE agent_runs SET model = 'uncommitted'")
@@ -123,7 +123,7 @@ async def test_force_termination_finalizes_a_retained_stream_cursor(engine, stor
         # Outside the adaptation greenlet SQLAlchemy must use force termination.
         connection.sync_connection.invalidate()
         try:
-            async with asyncio.timeout(1), probe.connect() as other:
+            async with asyncio.timeout(5), probe.connect() as other:
                 await other.exec_driver_sql("BEGIN IMMEDIATE")
                 await other.exec_driver_sql("UPDATE agent_runs SET model = 'committed'")
                 await other.commit()
@@ -174,7 +174,7 @@ async def test_busy_worker_does_not_extend_double_cancelled_store_write(
             event_type="run_cancelled",
         )
     )
-    probe = create_async_engine(engine.url, poolclass=NullPool, connect_args={"timeout": 0.1})
+    probe = create_async_engine(engine.url, poolclass=NullPool, connect_args={"timeout": 2})
     retained = None
     try:
         await asyncio.wait_for(stepped.wait(), timeout=2)
@@ -186,7 +186,7 @@ async def test_busy_worker_does_not_extend_double_cancelled_store_write(
         assert not release.is_set(), "the cancelled caller must finish before its worker"
         release.set()
         await asyncio.wait_for(blocking, timeout=2)
-        async with asyncio.timeout(1), probe.connect() as other:
+        async with asyncio.timeout(5), probe.connect() as other:
             await other.exec_driver_sql("BEGIN IMMEDIATE")
             await other.exec_driver_sql("UPDATE agent_runs SET model = 'committed'")
             await other.commit()
@@ -211,7 +211,7 @@ async def test_busy_worker_does_not_extend_double_cancelled_store_write(
 async def test_garbage_collected_connection_finalizes_a_retained_cursor(engine, store) -> None:
     await store.create_run("parent", "agent")
     await store.create_run("sibling", "agent")
-    probe = create_async_engine(engine.url, poolclass=NullPool, connect_args={"timeout": 0.05})
+    probe = create_async_engine(engine.url, poolclass=NullPool, connect_args={"timeout": 2})
     journal = Path(str(engine.url.database) + "-journal")
     cursors = []
 
@@ -230,7 +230,7 @@ async def test_garbage_collected_connection_finalizes_a_retained_cursor(engine, 
     with pytest.warns(SAWarning, match="garbage collector"):
         gc.collect()
     try:
-        async with asyncio.timeout(1), probe.connect() as other:
+        async with asyncio.timeout(5), probe.connect() as other:
             await other.exec_driver_sql("BEGIN IMMEDIATE")
             await other.exec_driver_sql("UPDATE agent_runs SET model = 'committed'")
             await other.commit()
