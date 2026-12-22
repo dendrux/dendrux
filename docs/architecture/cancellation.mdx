@@ -9,7 +9,7 @@ description: How a running or paused dendrux run is cleanly cancelled from any p
 
 The same operation is available without an `Agent` as `dendrux.cancel_run(run_id, tenant_id=..., state_store= or database_url=)`, for a route or CLI that cannot build the agent graph; see [Cancel a run without an Agent](/docs/recipes/cancel-run#cancel-a-run-without-an-agent). It has no in-process interrupt, so every running run stops at its next checkpoint.
 
-A run on another server is never preempted: it finishes its current model call or tool and cancels at the next checkpoint. Only a run executing in the same process, on the same `Agent` instance, is interrupted mid-step.
+A run on another server is never preempted: it finishes its current model call or tool and cancels at the next checkpoint. Mid-step interruption is local to the process and starts with a run owned by the requesting `Agent`.
 
 On Python 3.11, persisted runs detect cancellation lost during their recorder's store awaits and recover it before the next model call or tool dispatch on the recorder's task; handled cancellation inside provider or tool code does not trigger this guard. Cancellation lost before recorder creation (including the run's first save), after its last dispatch checkpoint (including its final write), or outside the recorder's store awaits is not recovered, and parallel tool batches dispatching on worker tasks are not guarded; Python 3.12+ is unchanged.
 
@@ -132,7 +132,7 @@ For a run that is executing somewhere this `Agent` instance cannot reach, tool e
 
 ## Interrupting `run()`
 
-When `run()` starts, the runner registers the task it executes on with the owning `Agent` (right after the run row is created) and unregisters it when `run()` ends. `cancel_run(run_id)` on **the same `Agent` instance, in the same process**, then cancels that task in addition to setting the durable flag, so an in-flight provider call is dropped instead of being waited for.
+When `run()` starts, the runner registers the task it executes on with the owning `Agent` (right after the run row is created) and unregisters it when `run()` ends. `cancel_run(run_id)` on **the same `Agent` instance, in the same process**, can interrupt that task in addition to setting the durable flag, subject to the registration and mark checks below.
 
 The contract:
 
@@ -140,10 +140,16 @@ The contract:
 - The row ends `cancelled`, and `run.cancelled` carries `{"reason": "cancel_requested", "interrupted": true, "partial_output": false}`.
 - **In-flight tools are interrupted** with `CancelledError`, like any asyncio task cancellation. A tool that must not be abandoned halfway should shield its critical section (`asyncio.shield`) or be written so that running it again is safe.
 - If the cancel arrives before registration, after the provider's last event, or after the run finished, the durable flag decides: see [Which wins](#which-wins-completion-or-cancellation).
-- Another `Agent` instance, or another process, only sets the durable flag. It does not interrupt this run.
+- A cancellation request from another process or an `Agent` that does not own the run sets the durable flag. A nested run can also be interrupted through a proved batch group, as described below.
 - Usage for the abandoned call is not recorded (providers report tokens only at the end).
 
-`cancel_run` with `cascade=True` cancels delegated children too; if a child is running in this process, it is interrupted the same way.
+`cancel_run` with `cascade=True` requests cancellation of delegated children too. With a built-in SQL store, Dendrux can interrupt a group of nested batch runs on a shared task when every run from the requested frame through the innermost frame has a confirmed durable mark for its current claim. The requesting `Agent` must own the outermost frame in that group. The group can include marked inner runs owned by other `Agent` instances. The outermost frame consumes the interrupt, so enclosing runs outside the group can continue.
+
+Batch interruption defers to the requested run's next checkpoint if an active inner run is unmarked or its registration is uncertain, if any enclosing frame is unbound or uncertain, or if any stream is registered on the same task. That checkpoint may come only after the inline tool or child returns.
+
+If a durable mark commits but its acknowledgement is lost, the request remains set. Local interruption requires a later call to confirm the exact mark for the current registration and claim.
+
+Stream interruption uses the exact registered event. Advance and close a provider stream from the same consuming task.
 
 ## `task.cancel()` versus `cancel_run`
 
@@ -210,7 +216,7 @@ async with agent.stream("Write me a long essay", tenant_id=None) as stream:
     partial = events[-1].run_result.answer              # partial text from the current turn
 ```
 
-The interrupt lives on the `Agent` instance, so it only reaches streams and `submit_*` calls that instance is driving (an in-process interrupt of a `submit_*` or `resume` call returns a `CANCELLED` result; see [Cancelling a run](/docs/recipes/cancel-run#in-process-submitresume-task)).  `cancel_run` from another process (or another `Agent` object) still sets the durable flag; that run finishes its current model call and cancels at the next checkpoint. If you need cross-process mid-stream interruption, call `cancel_run` on the instance that owns the stream, for example by routing the request to the server that holds the SSE connection.
+The stream's interrupt event lives on its owning `Agent` instance. A stream cancellation request from another process or `Agent` sets the durable flag, which the stream observes at its next checkpoint. If you need cross-process mid-stream interruption, call `cancel_run` on the instance that owns the stream, for example by routing the request to the server that holds the SSE connection.
 
 The abandoned model call reports no usage (providers send token counts only at the end of a stream), so `usage` on the cancelled result covers completed iterations only. The interrupted call is not stored as an `llm_interactions` row; the partial answer on the run row and the `run.cancelled` payload are the audit trail.
 

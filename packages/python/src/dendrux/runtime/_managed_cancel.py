@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import logging
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from dendrux import _codes
@@ -20,12 +21,13 @@ from dendrux.runtime._managed_tree import WaitNode, _descend
 from dendrux.types import RunResult, RunStatus, ToolResult, _usage_from_dict
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Awaitable, Callable, Sequence
 
     from dendrux.agent import Agent
     from dendrux.loops.base import LoopNotifier, LoopRecorder
     from dendrux.runtime._managed_pending import ManagedHop, ReadHop, Workflow
     from dendrux.runtime._managed_tree import WalkTree, WorkflowTree
+    from dendrux.runtime._scoped_cancel import ScopedCancelStore
     from dendrux.runtime.state import (
         BindManagedChildRequest,
         BindManagedChildResult,
@@ -169,27 +171,74 @@ class ManagedCancelPages:
         rows = await self.store.get_managed_cancel_children_page(
             parent_ids, after=after, limit=limit, tenant_id=tenant_id
         )
-        ids, skipped = [], []
-        for row in rows:
-            try:
-                child = self._child_id(row)
-            except ManagedStateError:
-                skipped.append(str(row[0]))
-            else:
-                if child is not None:
-                    ids.append(child)
-        return CancelPage(
-            tuple(ids), rows[-1][0] if rows else after, len(rows) >= limit, tuple(skipped)
-        )
+        return _filtered_cancel_page(rows, after, limit, self._child_id)
+
+
+def _filtered_cancel_page(
+    rows: Sequence[Any], after: str | None, limit: int, child_id: Callable[[Any], str | None]
+) -> CancelPage:
+    ids, skipped = [], []
+    for row in rows:
+        try:
+            child = child_id(row)
+        except ManagedStateError:
+            skipped.append(str(row[0]))
+        else:
+            if child is not None:
+                ids.append(child)
+    return CancelPage(
+        tuple(ids), rows[-1][0] if rows else after, len(rows) >= limit, tuple(skipped)
+    )
 
 
 class AllCancelPages(ManagedCancelPages):
     """Include legacy edges while validating every non-null managed child header."""
 
     def _child_id(self, row: Any) -> str:
-        if row[2] is not None:
-            _state().ManagedHeader.from_dict(row[2], run_id=row[0])
-        return str(row[0])
+        return _all_cancel_child_id(row)
+
+
+def _all_cancel_child_id(row: Any) -> str:
+    if row[2] is not None:
+        _state().ManagedHeader.from_dict(row[2], run_id=row[0])
+    return str(row[0])
+
+
+@dataclass(frozen=True)
+class ScopedCancelPages:
+    """Read scoped children and preserve the legacy and managed edge policies."""
+
+    store: ScopedCancelStore
+    child_id: Callable[[Any], str | None]
+    skipped_run_ids: list[str] = field(default_factory=list)
+
+    async def read(
+        self, parent_ids: Sequence[str], *, after: str | None, limit: int, tenant_id: str | None
+    ) -> CancelPage:
+        rows = await self.store.get_scoped_cancel_children_page(
+            parent_ids, after=after, limit=limit, tenant_id=tenant_id
+        )
+        return _filtered_cancel_page(
+            [(row.child_id, row.parent_id, row.header) for row in rows], after, limit, self.child_id
+        )
+
+
+def scoped_cancel_pages(
+    store: ScopedCancelStore, record: RunRecord, header: object, *, cascade: bool
+) -> ScopedCancelPages | None:
+    """Choose the existing traversal policy using the scoped root projection."""
+    if record.storage_format == STORAGE_FORMAT_CHECKPOINTED and header is not None:
+        _check_cancel_root_header(record.id, header)
+        if cascade:
+            return ScopedCancelPages(store, _all_cancel_child_id)
+        return ScopedCancelPages(store, partial(cancel_child_id, root_run_id=record.id))
+    if cascade:
+        return ScopedCancelPages(store, _legacy_cancel_child_id)
+    return None
+
+
+def _legacy_cancel_child_id(row: tuple[str, object, object]) -> str:
+    return row[0]
 
 
 def can_mark_cancel(store: Any) -> bool:
@@ -210,16 +259,20 @@ async def cancel_scope(
     value = (await getter(record.id) or {}).get(_state().MANAGED_HEADER_KEY) if getter else None
     if value is None:
         return cascade, None
-    header = _state().ManagedHeader.from_dict(value, run_id=record.id)
-    if header.parent_run_id is not None:
-        raise ManagedChildControlError(record.id)
-    if header.root_run_id != record.id:
-        raise ManagedStateError(reason="header_invalid", run_id=record.id)
+    _check_cancel_root_header(record.id, value)
     require_cancellation(store, record.id)
     pages: CancelPageReader = (
         AllCancelPages(store, record.id) if cascade else ManagedCancelPages(store, record.id)
     )
     return True, pages
+
+
+def _check_cancel_root_header(run_id: str, value: object) -> None:
+    header = _state().ManagedHeader.from_dict(value, run_id=run_id)
+    if header.parent_run_id is not None:
+        raise ManagedChildControlError(run_id)
+    if header.root_run_id != run_id:
+        raise ManagedStateError(reason="header_invalid", run_id=run_id)
 
 
 def cancel_child_id(item: Any, root_run_id: str) -> str | None:
@@ -509,14 +562,35 @@ async def mark_subtree(
     if not can_mark_cancel(store):
         return await legacy_cancel_levels(store, run_id, tenant_id, limit)
     mark = _state().require_store_method(store, "mark_cancel_requested")
-    pages = pages or LegacyCancelPages(store)
+
+    async def mark_frontier(frontier: list[str]) -> None:
+        if await mark(frontier, tenant_id=tenant_id):
+            for rid in frontier:
+                signal(rid)
+
+    return await walk_cancel_frontiers(
+        run_id,
+        tenant_id=tenant_id,
+        limit=limit,
+        pages=pages or LegacyCancelPages(store),
+        mark_frontier=mark_frontier,
+    )
+
+
+async def walk_cancel_frontiers(
+    run_id: str,
+    *,
+    tenant_id: str | None,
+    limit: int,
+    pages: CancelPageReader,
+    mark_frontier: Callable[[list[str]], Awaitable[None]],
+) -> tuple[list[list[str]], bool]:
+    """Mark each frontier before scanning children, preserving root-inclusive admission."""
     levels, visited, frontier = [[run_id]], {run_id}, [run_id]
     truncated = False
     while frontier:
         # Wait for creators holding parent FOR SHARE before scanning committed children.
-        if await mark(frontier, tenant_id=tenant_id):
-            for rid in frontier:
-                signal(rid)
+        await mark_frontier(frontier)
         if truncated:
             break
         following, truncated = await _scan_frontier(pages, frontier, tenant_id, visited, limit)

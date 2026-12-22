@@ -580,14 +580,17 @@ async def _cancel_phase(mode):
         tool_result_transform=effects.transform(),
     )
     if mode == "cancel-crash":
-        fanout = await parked(store, root, [Child(status="running"), Child(status="running")])
-        original = store.request_cancel
+        from functools import wraps
 
+        fanout = await parked(store, root, [Child(status="running"), Child(status="running")])
+        original = store.mark_scoped_cancel_requested
+
+        @wraps(original)
         async def request(*args, **kwargs):
             await original(*args, **kwargs)
             os._exit(17)
 
-        store.request_cancel = request
+        store.mark_scoped_cancel_requested = request
         await root.cancel_run(fanout.run_id, tenant_id=TENANT)
         raise RuntimeError("cancel cut was not reached")
     async with AsyncSession(engine) as session:
