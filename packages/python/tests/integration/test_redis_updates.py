@@ -228,10 +228,12 @@ async def test_a_hint_sent_by_one_instance_reaches_the_consumer_of_another(chann
     writer, reader = make(channel=channel), make(channel=channel)
     consumer = Consumer()
     lease = await listening(reader, consumer)
+    await warm_up_delivery(writer, consumer, "R0")
+    consumer.hints.clear()
     writer.enqueue(["R1", "R2"])
     await writer.flush()
     await eventually(lambda: consumer.hints == [("R1", "R2")])
-    assert writer.stats().sent == 2
+    assert writer.stats().sent == 3  # R0 warm-up, then R1 and R2
     await reader._release_listener(lease)
     await reader.close()
     await writer.close()
@@ -344,9 +346,10 @@ async def test_a_listener_whose_pings_go_unanswered_degrades_then_recovers(
     proxy.stall_up = False
     await eventually(lambda: reader.healthy and consumer.gaps >= gaps + 2, timeout=15)
     writer = make(channel=channel)
+    await warm_up_delivery(writer, consumer, "R0")
     writer.enqueue(["R1"])
     await writer.flush()
-    await eventually(lambda: consumer.ids == ["R1"])
+    await eventually(lambda: consumer.ids == ["R0", "R1"])
     await reader._release_listener(lease)
     await reader.close()
     await writer.close()
@@ -368,9 +371,10 @@ async def test_a_killed_listener_connection_surfaces_a_gap_and_resubscribes_once
     assert survivor["id"] != victim["id"]
     assert await numsub(admin, channel) == 1
     writer = make(channel=channel)
+    await warm_up_delivery(writer, consumer, "R0")
     writer.enqueue(["R9"])
     await writer.flush()
-    await eventually(lambda: consumer.ids == ["R9"])
+    await eventually(lambda: consumer.ids == ["R0", "R9"])
     await reader._release_listener(lease)
     await reader.close()
     await writer.close()
@@ -391,9 +395,10 @@ async def test_an_oversized_message_is_dropped_without_a_connection_gap(
     assert consumer.hints == [] and reader.stats().bad_messages == 0  # it never reached the decoder
     await eventually_async(lambda: _count(admin, name), 1)
     writer = make(channel=channel)
+    await warm_up_delivery(writer, consumer, "R0")
     writer.enqueue(["R1"])
     await writer.flush()
-    await eventually(lambda: consumer.ids == ["R1"])
+    await eventually(lambda: consumer.ids == ["R0", "R1"])
     assert reader.healthy and consumer.gaps == gaps
     assert reader._generation == generation
     (survivor,) = await clients(admin, name)
