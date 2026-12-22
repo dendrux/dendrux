@@ -11,6 +11,11 @@ def test_runtime_has_no_backend_special_cases():
         ("runtime/state.py", "__getattr__", "SQLAlchemyStateStore"),
         ("runtime/state.py", "claimed_store", "isinstance(store, _ClaimedStateStore)"),
         ("runtime/state.py", "unclaimed_store", "isinstance(store, _ClaimedStateStore)"),
+        (
+            "runtime/_capabilities.py",
+            "_cancel_claim_binding",
+            "isinstance(store, _ClaimedStateStore)",
+        ),
     }
     observed = set()
     forbidden = re.compile(r"dialect\.name|SQLAlchemyStateStore|isinstance\(.*StateStore\)?")

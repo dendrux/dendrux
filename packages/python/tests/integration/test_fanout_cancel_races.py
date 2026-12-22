@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import AsyncExitStack
+from functools import wraps
 from typing import Any
 
 import pytest
@@ -83,7 +84,7 @@ async def test_r5_x4_bind_transaction_wins_then_cancel_sees_the_whole_batch(
     async with AsyncExitStack() as stack:
         binder, canceller = await _pools(stack, engine, ["t8-bind", "t8-cancel"])
         partial, release, marking = asyncio.Event(), asyncio.Event(), asyncio.Event()
-        child_write, mark = binder._bind_child, canceller.mark_cancel_requested
+        child_write, mark = binder._bind_child, canceller.mark_scoped_cancel_requested
 
         async def held(*args: Any, **kwargs: Any) -> None:
             await child_write(*args, **kwargs)
@@ -91,12 +92,13 @@ async def test_r5_x4_bind_transaction_wins_then_cancel_sees_the_whole_batch(
                 partial.set()
                 await asyncio.wait_for(release.wait(), HANG_TIMEOUT)
 
+        @wraps(mark)
         async def marking_root(*args: Any, **kwargs: Any) -> Any:
             marking.set()
             return await mark(*args, **kwargs)
 
         monkeypatch.setattr(binder, "_bind_child", held)
-        monkeypatch.setattr(canceller, "mark_cancel_requested", marking_root)
+        monkeypatch.setattr(canceller, "mark_scoped_cancel_requested", marking_root)
         async with asyncio.timeout(HANG_TIMEOUT):
             binding = asyncio.create_task(binder.bind_managed_children(request))
             await asyncio.wait_for(partial.wait(), HANG_TIMEOUT)

@@ -78,6 +78,7 @@ elif result.meta.get("cancel_requested"):
 
 - Pass exactly one of `state_store=` and `database_url=`. A `state_store` stays yours and is never closed. A `database_url` store is opened and disposed inside the call, which costs an engine per call. Pass the right URL: a SQLite path that does not exist yet (a typo, say) is created as an empty database with the Dendrux schema, and the call then raises `RunNotFoundError`. For a route that cancels often, create one store at startup and pass it.
 - The operation is the one `Agent.cancel_run` performs: a paused run (a paused root included) is cancelled at once; a running run, including a root that is itself running a slow tool, gets a durable request and stops at its next checkpoint, in whichever process owns it; a finished run is left as it is. Subagents of a managed workflow are always included, deepest first and the root last. `cascade=True` (the default here) also includes legacy delegated descendants. The result has the same shape as `Agent.cancel_run`, including `meta["cascade"]`.
+- The cancellation result reads undelivered note IDs in pages after reading the run.
 - `max_nodes=` bounds the traversal (default 10,000, the root included). There is no cursor, so the same bound visits the same runs. If the traversal was cut at the bound (`meta["cascade_truncated"]` is true and the cascade list shows runs not reached), call again with a larger `max_nodes`. The flag is also set when every node was visited but the outcome summary reached its 1,000-entry cap, or when a malformed child was skipped; a larger bound does not help there. Read the cascade entries, and for a skipped child fix the cause and repeat the call.
 - A managed subagent id is refused with `ManagedChildControlError`: cancel its root.
 - Storage cost: the `max_nodes` bound limits how many runs are affected, not always how much the store reads. A legacy custom store without the frontier-marking methods loads and sorts the whole subtree before applying `max_nodes`. On the managed-only paged path, legacy delegated children are filtered after they are fetched, so a root with very many of them can read every page even with `max_nodes=1`. The built-in SQL stores use the paged path.
@@ -127,7 +128,7 @@ STATE AFTER CANCEL
 
 Sets `cancel_requested=True` on the row. The runner observes the flag at two checkpoints: the top of the next iteration, and the pre-pause boundary after the current iteration's loop body returns.
 
-When the run is executing in another process, or on a different `Agent` instance, tool calls and the in-flight LLM call are **not preempted**. Cancellation is observed *between steps*. An interrupted tool can leave external systems in a partial state, so cooperative beats preemptive there. See [Cancellation](/docs/architecture/cancellation) for the design tradeoffs. (A run executing on the `Agent` instance you call `cancel_run` on is interrupted; see the next two sections.)
+A request from another process takes effect at a checkpoint. A request on an `Agent` that does not own the run also uses the durable flag. A nested batch run owned by another `Agent` can be interrupted as part of a proved group on the same task. See [Cancellation](/docs/architecture/cancellation).
 
 When the runner observes the flag, it finalizes the run as `CANCELLED` and emits `run.cancelled`. Whichever party wins the atomic CAS owns the event.
 
@@ -135,7 +136,13 @@ The returned `RunResult` is a receipt: `status` is still `running` and `meta["ca
 
 ### Batch `run()` on this `Agent` instance
 
-Since 0.3.0 a batch `run()` is interruptible too. If `agent.run(...)` is executing in this process and you call `cancel_run(run_id)` on the same `Agent` object, the in-flight model call or tool is cancelled and `run()` **returns** a result instead of raising:
+With a built-in SQL store, an immediate batch interrupt requires confirmed durable marks for the current claims from the requested run through the innermost active run on the task. The requesting `Agent` must own the outermost marked frame and can interrupt marked inner runs owned by other instances.
+
+The requested run stops at its next checkpoint if any active inner frame is unmarked or uncertain, if any enclosing frame is unbound or uncertain, or if any stream is registered on the same task. The checkpoint may come only after an inline tool or child run returns.
+
+If a durable mark commits but its acknowledgement is lost, the request remains set. Local interruption requires a later call to confirm the exact mark for the current registration and claim.
+
+When the model call or tool is interrupted, `run()` **returns** a cancellation result:
 
 [//]: # "docs-test: skip - placeholder: `...` stands for your other arguments"
 
@@ -170,7 +177,7 @@ async with agent.stream("Draft the announcement", tenant_id=None) as stream:
 
 `run.cancelled` then carries `{"reason": "cancel_requested", "interrupted": true, "partial_output": true}`. If the model's final event had already arrived when the cancel landed, the run completes as `success` instead: a finished answer is never thrown away.
 
-The interrupt only reaches runs and streams driven by this `Agent` instance in this process. From another process, `cancel_run` sets the durable flag and the run cancels at its next checkpoint. Route interruption requests to the server that holds the stream.
+Stream interruption uses the exact registered event on this `Agent` instance. Advance and close the stream on the same consuming task. From another process, `cancel_run` sets the durable flag and the run cancels at its next checkpoint. Route interruption requests to the server that holds the stream.
 
 Closing the stream yourself (`aclose()` / leaving `async with`) also ends the run as `cancelled` and persists the partial answer, with `{"reason": "stream_closed"}`.
 
@@ -242,7 +249,7 @@ print(result.meta["cascade"])    # [{'run_id': ..., 'outcome': 'cancelled' | 'ca
 
 The built-in store marks cancellation requests on each level of the run tree before reading the next level in pages of at most 500. It then finalizes paused descendants deepest first, with the root last. New admission under a marked parent is refused; a creator already past the parent check commits before that parent's scan. On SQLite, delegated creation briefly acquires the writer lock before checking the parent. Running descendants remain cooperative across processes; the terminal event or status confirms that they stopped.
 
-Traversal stays inside the root's actual tenant, including untenanted runs, even for an explicit `UNSCOPED` call. The tenant is checked when the call starts; scoping every later write and read to that tenant is planned for a later release. Finished rows keep their cancellation flags. `Budget.max_subtree_nodes` bounds traversal (default 10,000, including the root). A `cascade_truncated` warning means remaining branches need explicit attention. `meta["cascade"]` is separately capped at 1,000 outcomes, and `meta["cascade_truncated"]` can also mean the summary was shortened. Cancelling a mid-tree run leaves its ancestors and their other branches running. See [Cancellation](/docs/architecture/cancellation#cascade).
+Traversal stays inside the root's actual tenant, including untenanted runs, even for an explicit `UNSCOPED` call. Built-in SQL stores scope cancellation reads and writes to that tenant. Custom stores without scoped cancellation check the tenant when the call starts. Finished rows keep their cancellation flags. `Budget.max_subtree_nodes` bounds traversal (default 10,000, including the root). A `cascade_truncated` warning means remaining branches need explicit attention. `meta["cascade"]` is separately capped at 1,000 outcomes, and `meta["cascade_truncated"]` can also mean the summary was shortened. Cancelling a mid-tree run leaves its ancestors and their other branches running. See [Cancellation](/docs/architecture/cancellation#cascade).
 
 ## Notes
 

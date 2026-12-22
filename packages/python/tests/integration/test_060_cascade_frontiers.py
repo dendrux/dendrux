@@ -4,6 +4,7 @@ import asyncio
 import json
 import time
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from functools import wraps
 
 import pytest
@@ -40,20 +41,35 @@ async def seed(store, links, *, tenant="t", status="paused"):
     return ids
 
 
-def observe_frontiers(store, monkeypatch):
-    marks, scans, finalized = [], [], []
-    mark, scan, finalize = (
-        store.mark_cancel_requested,
-        store.get_children_page,
-        store.finalize_with_event,
-    )
+@pytest.fixture(params=[True, False], ids=["scoped", "legacy"])
+def cancellation_methods(store, monkeypatch, request):
+    if request.param:
+        return (
+            "mark_scoped_cancel_requested",
+            "get_scoped_cancel_children_page",
+            "settle_scoped_cancel_pause",
+        )
+    monkeypatch.setattr(store, "capabilities", replace(store.capabilities, scoped_cancel=False))
+    return "mark_cancel_requested", "get_children_page", "finalize_with_event"
 
+
+def observe_frontiers(store, monkeypatch, cancellation_methods):
+    marks, scans, finalized = [], [], []
+    mark_name, scan_name, finalize_name = cancellation_methods
+    mark, scan, finalize = (getattr(store, method) for method in cancellation_methods)
+
+    @wraps(mark)
     async def marking(ids, **kwargs):
         marks.append(tuple(ids))
         return await mark(ids, **kwargs)
 
+    @wraps(scan)
     async def scanning(ids, **kwargs):
-        assert tuple(ids) in marks, "frontier scanned before durable mark"
+        if mark_name == "mark_cancel_requested":
+            assert tuple(ids) in marks, "frontier scanned before durable mark"
+        else:
+            assert set(ids) <= {rid for batch in marks for rid in batch}
+            assert all(len(batch) <= 500 for batch in marks)
         for rid in ids:
             row = await store.get_run(rid)
             assert row.cancel_requested or row.status in {
@@ -73,9 +89,9 @@ def observe_frontiers(store, monkeypatch):
         finalized.append(rid)
         return await finalize(rid, **kwargs)
 
-    monkeypatch.setattr(store, "mark_cancel_requested", marking)
-    monkeypatch.setattr(store, "get_children_page", scanning)
-    monkeypatch.setattr(store, "finalize_with_event", finalizing)
+    monkeypatch.setattr(store, mark_name, marking)
+    monkeypatch.setattr(store, scan_name, scanning)
+    monkeypatch.setattr(store, finalize_name, finalizing)
     return marks, scans, finalized
 
 
@@ -83,7 +99,9 @@ def observe_frontiers(store, monkeypatch):
     "shape", ["star", "deep", "cycle", "terminal", "terminal_root", "mid_tree", "foreign"]
 )
 @pytest.mark.parametrize("scope", ["t", None])
-async def test_frontiers_mark_before_scan_and_finalize_deepest(store, monkeypatch, shape, scope):
+async def test_frontiers_mark_before_scan_and_finalize_deepest(
+    store, monkeypatch, shape, scope, cancellation_methods
+):
     links = [("r", None), ("c", "r"), ("g", "c"), ("s", "r")]
     if shape == "star":
         links = [("r", None), *((f"c{i}", "r") for i in range(501))]
@@ -112,7 +130,7 @@ async def test_frontiers_mark_before_scan_and_finalize_deepest(store, monkeypatc
                 update(AgentRun).where(AgentRun.id == ids["s"]).values(tenant_id="foreign")
             )
             await session.commit()
-    marks, scans, finalized = observe_frontiers(store, monkeypatch)
+    marks, scans, finalized = observe_frontiers(store, monkeypatch, cancellation_methods)
     agent = Agent(prompt="p", state_store=store, strict_tenancy=False)
     root = ids["c"] if shape == "mid_tree" else ids["r"]
     # Omitted tenant scope still confines traversal to the actual root's tenant.
@@ -152,10 +170,10 @@ async def test_frontiers_mark_before_scan_and_finalize_deepest(store, monkeypatc
 
 
 async def test_cascade_bound_marks_retained_frontier_and_reports_truncation(
-    store, monkeypatch, caplog
+    store, monkeypatch, caplog, cancellation_methods
 ):
     ids = await seed(store, [("r", None), ("c", "r"), ("g", "c"), ("gg", "g")])
-    marks, scans, finalized = observe_frontiers(store, monkeypatch)
+    marks, scans, finalized = observe_frontiers(store, monkeypatch, cancellation_methods)
     agent = Agent(
         prompt="p",
         state_store=store,
@@ -174,11 +192,13 @@ async def test_cascade_bound_marks_retained_frontier_and_reports_truncation(
     await agent.close()
 
 
-async def test_grandchild_after_parent_scan_is_refused(store, monkeypatch):
+async def test_grandchild_after_parent_scan_is_refused(store, monkeypatch, cancellation_methods):
     ids = await seed(store, [("r", None), ("c", "r")], status="running")
-    original = store.get_children_page
+    _, method, _ = cancellation_methods
+    original = getattr(store, method)
     attempts = []
 
+    @wraps(original)
     async def scanning(frontier, **kwargs):
         page = await original(frontier, **kwargs)
         if ids["c"] in frontier:
@@ -192,7 +212,7 @@ async def test_grandchild_after_parent_scan_is_refused(store, monkeypatch):
                 attempts.append("admitted")
         return page
 
-    monkeypatch.setattr(store, "get_children_page", scanning)
+    monkeypatch.setattr(store, method, scanning)
     agent = Agent(prompt="p", state_store=store, strict_tenancy=False)
     await agent.cancel_run(ids["r"], cascade=True, tenant_id="t")
     assert attempts == ["refused"]
@@ -228,7 +248,7 @@ async def test_frontier_store_statement_budget(store, engine, size, record_prope
 
 
 async def test_creator_checked_parent_before_mark_is_seen_after_commit(
-    store, engine, monkeypatch, record_property
+    store, engine, monkeypatch, record_property, cancellation_methods
 ):
     if engine.dialect.name != "postgresql":
         pytest.skip("Postgres FOR SHARE and UPDATE row-lock serialization")
@@ -237,7 +257,8 @@ async def test_creator_checked_parent_before_mark_is_seen_after_commit(
     creator = store_for_engine(engine)
     checked, release, marking = asyncio.Event(), asyncio.Event(), asyncio.Event()
     original_factory = creator._session_factory
-    original_mark = store.mark_cancel_requested
+    method, _, _ = cancellation_methods
+    original_mark = getattr(store, method)
     elapsed = []
 
     @asynccontextmanager
@@ -254,6 +275,7 @@ async def test_creator_checked_parent_before_mark_is_seen_after_commit(
             session.commit = commit
             yield session
 
+    @wraps(original_mark)
     async def mark(frontier, **kwargs):
         marking.set()
         started = time.monotonic()
@@ -262,7 +284,7 @@ async def test_creator_checked_parent_before_mark_is_seen_after_commit(
         return result
 
     monkeypatch.setattr(creator, "_session_factory", held_commit)
-    monkeypatch.setattr(store, "mark_cancel_requested", mark)
+    monkeypatch.setattr(store, method, mark)
     agent = Agent(prompt="p", state_store=store, strict_tenancy=False)
     creation = asyncio.create_task(
         creator.create_run(child, "child", parent_run_id=root, tenant_id="t")
@@ -299,7 +321,7 @@ async def test_creator_checked_parent_before_mark_is_seen_after_commit(
         await agent.close()
 
 
-async def test_parallel_cascades_finalize_each_run_once(store, engine):
+async def test_parallel_cascades_finalize_each_run_once(store, engine, cancellation_methods):
     if engine.dialect.name != "postgresql":
         pytest.skip("Real independent Postgres transactions")
     ids = await seed(store, [("r", None), ("c", "r"), ("g", "c")])
@@ -308,14 +330,19 @@ async def test_parallel_cascades_finalize_each_run_once(store, engine):
         for _ in range(8)
     ]
     marks = []
+    method, _, _ = cancellation_methods
     for agent in agents:
-        original = agent._state_store.mark_cancel_requested
+        inner = agent._state_store
+        if method == "mark_cancel_requested":
+            inner.capabilities = replace(inner.capabilities, scoped_cancel=False)
+        original = getattr(inner, method)
 
+        @wraps(original)
         async def mark(frontier, *, tenant_id, original=original):
             marks.append(tuple(frontier))
             return await original(frontier, tenant_id=tenant_id)
 
-        agent._state_store.mark_cancel_requested = mark
+        setattr(inner, method, mark)
     try:
         results = await asyncio.gather(
             *(a.cancel_run(ids["r"], cascade=True, tenant_id="t") for a in agents)
@@ -332,7 +359,7 @@ async def test_parallel_cascades_finalize_each_run_once(store, engine):
 
 
 async def test_sqlite_creator_checked_parent_is_seen_after_serialized_commit(
-    store, engine, monkeypatch
+    store, engine, monkeypatch, cancellation_methods
 ):
     if engine.dialect.name != "sqlite":
         pytest.skip("Postgres parent-row locking is exercised separately")
@@ -340,7 +367,8 @@ async def test_sqlite_creator_checked_parent_is_seen_after_serialized_commit(
     await store.create_run(root, "parent", tenant_id="t")
     creator = store_for_engine(engine)
     original_factory = creator._session_factory
-    original_mark = store.mark_cancel_requested
+    method, _, _ = cancellation_methods
+    original_mark = getattr(store, method)
     checked, release, cancel_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
     marks = []
 
@@ -357,12 +385,13 @@ async def test_sqlite_creator_checked_parent_is_seen_after_serialized_commit(
             session.commit = commit
             yield session
 
+    @wraps(original_mark)
     async def mark(frontier, **kwargs):
         marks.append(tuple(frontier))
         return await original_mark(frontier, **kwargs)
 
     monkeypatch.setattr(creator, "_session_factory", held_commit)
-    monkeypatch.setattr(store, "mark_cancel_requested", mark)
+    monkeypatch.setattr(store, method, mark)
     agent = Agent(prompt="p", state_store=store, strict_tenancy=False)
     creation = asyncio.create_task(
         creator.create_run(child, "child", parent_run_id=root, tenant_id="t")
