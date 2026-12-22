@@ -8,16 +8,21 @@ from typing import TYPE_CHECKING, Any
 from dendrux._lifecycle import PAUSE_STATUS_VALUES, TERMINAL_STATUSES, CancelReason, StoredEventType
 from dendrux.errors import RunNotFoundError
 from dendrux.runtime import _managed_cancel
+from dendrux.runtime._bounds import MAX_SMALL_PAGE
+from dendrux.runtime._capabilities import scoped_cancel_store
 from dendrux.runtime._run_errors import _error_info_from_meta
 from dendrux.runtime._run_events import _attach_undelivered_notes, _transition_with_event
 from dendrux.runtime._run_pending import _recovery_info, _stop_reason_from_meta
-from dendrux.runtime.state import UNSCOPED
+from dendrux.runtime.state import UNSCOPED, _Unscoped
+from dendrux.runtime.tasks import _ScopedSignals
 from dendrux.types import RunResult, RunStatus, UsageStats
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from dendrux.runtime._scoped_cancel import CancelMark, CancelTenant, ScopedCancelStore
     from dendrux.runtime.state import RunRecord, StateStore, TenantScope
+    from dendrux.runtime.tasks import RunTaskManager
 
     LocalSignal = Callable[[str], object]
 
@@ -30,6 +35,7 @@ async def cancel_run(
     cascade: bool,
     max_nodes: int,
     signal: LocalSignal | None = None,
+    task_manager: RunTaskManager | None = None,
 ) -> RunResult:
     """Request cancellation of ``run_id`` and settle what can be settled now.
 
@@ -38,9 +44,49 @@ async def cancel_run(
     managed subtree (``cascade`` adds legacy edges) and managed children are refused.
     Each run gets the durable request first, then a status CAS over pause statuses only,
     with its terminal event written atomically; a RUNNING row is never finalized here.
-    ``signal`` interrupts same-process work for a run id: after a frontier is marked,
-    when a run's CAS fails, and for every requested run once the call ends, success or not.
+    ``task_manager`` supplies claim-checked local signals on the scoped route and the
+    run-ID callback on the legacy route. Without a manager, ``signal`` is a legacy-only
+    callback for marked frontiers and requested runs, including when cancellation fails.
     """
+    scoped = scoped_cancel_store(store, run_id=run_id)
+    if scoped is None:
+        return await _cancel_legacy(
+            store,
+            run_id,
+            tenant_id=tenant_id,
+            cascade=cascade,
+            max_nodes=max_nodes,
+            signal=task_manager.cancel if task_manager is not None else signal,
+        )
+    if isinstance(tenant_id, _Unscoped):
+        root = await store.get_run(run_id)
+        if root is None:
+            raise RunNotFoundError(run_id)
+        tenant_id = root.tenant_id
+    signals = (
+        _ScopedSignals(task_manager, store, max_nodes=max_nodes)
+        if task_manager is not None
+        else None
+    )
+    return await _cancel_scoped(
+        scoped,
+        run_id,
+        tenant_id=tenant_id,
+        cascade=cascade,
+        max_nodes=max_nodes,
+        signals=signals,
+    )
+
+
+async def _cancel_legacy(
+    store: StateStore,
+    run_id: str,
+    *,
+    tenant_id: TenantScope,
+    cascade: bool,
+    max_nodes: int,
+    signal: LocalSignal | None,
+) -> RunResult:
     record = await store.get_run(run_id)
     if record is None or not (tenant_id is UNSCOPED or record.tenant_id == tenant_id):
         raise RunNotFoundError(run_id)
@@ -64,6 +110,101 @@ async def cancel_run(
         return result
     finally:
         settlement.flush()
+
+
+@dataclass
+class _ScopedMarks:
+    store: ScopedCancelStore
+    tenant_id: CancelTenant
+    signals: _ScopedSignals | None
+    deliver_during_walk: bool
+    marked: set[str] = field(default_factory=set)
+    deferred: list[tuple[Callable[[CancelMark], None], CancelMark]] = field(default_factory=list)
+
+    async def frontier(self, frontier: list[str]) -> None:
+        capture = self.signals.capture if self.signals is not None else None
+        for offset in range(0, len(frontier), MAX_SMALL_PAGE):
+            batch = frontier[offset : offset + MAX_SMALL_PAGE]
+            targets = {rid: capture(self.tenant_id, rid) for rid in batch} if capture else {}
+            for mark in await self.store.mark_scoped_cancel_requested(
+                batch, tenant_id=self.tenant_id
+            ):
+                self.marked.add(mark.run_id)
+                deliver = targets.get(mark.run_id)
+                if deliver is not None:
+                    self._deliver(deliver, mark)
+
+    def _deliver(self, deliver: Callable[[CancelMark], None], mark: CancelMark) -> None:
+        if self.deliver_during_walk:
+            deliver(mark)
+        else:
+            self.deferred.append((deliver, mark))
+
+    def flush(self) -> None:
+        for deliver, mark in self.deferred:
+            deliver(mark)
+        if self.signals is not None:
+            self.signals.flush()
+
+
+async def _cancel_scoped(
+    store: ScopedCancelStore,
+    run_id: str,
+    *,
+    tenant_id: CancelTenant,
+    cascade: bool,
+    max_nodes: int,
+    signals: _ScopedSignals | None,
+) -> RunResult:
+    view = await store.get_cancel_run(run_id, tenant_id=tenant_id)
+    if view is None:
+        raise RunNotFoundError(run_id)
+    pages = _managed_cancel.scoped_cancel_pages(store, view.record, view.header, cascade=cascade)
+    marks = _ScopedMarks(store, tenant_id, signals, deliver_during_walk=pages is not None)
+    settlement = _Settlement(None, False)
+    try:
+        truncated = False
+        if pages is not None:
+            levels, truncated = await _managed_cancel.walk_cancel_frontiers(
+                run_id,
+                tenant_id=tenant_id,
+                limit=max_nodes,
+                pages=pages,
+                mark_frontier=marks.frontier,
+            )
+            settlement.outcomes.extend(
+                {"run_id": rid, "outcome": "skipped"} for rid in pages.skipped_run_ids
+            )
+            for rid in (rid for level in reversed(levels[1:]) for rid in level):
+                settlement.record_descendant(
+                    rid, await _settle_scoped(store, rid, tenant_id, marks.marked)
+                )
+        elif view.record.status not in TERMINAL_STATUSES:
+            await marks.frontier([run_id])
+        outcome = await _settle_scoped(store, run_id, tenant_id, marks.marked)
+        result_view = await store.get_scoped_cancel_result(run_id, tenant_id=tenant_id)
+        if result_view is None:
+            raise RunNotFoundError(run_id)
+        result = record_to_run_result(result_view.record)
+        result.recovery = result_view.recovery
+        if result_view.undelivered_note_ids:
+            result.meta["undelivered_notes"] = list(result_view.undelivered_note_ids)
+        if pages is not None:
+            settlement.outcomes.append({"run_id": run_id, "outcome": outcome})
+            settlement.describe(result, truncated=truncated)
+        return result
+    finally:
+        marks.flush()
+
+
+async def _settle_scoped(
+    store: ScopedCancelStore, run_id: str, tenant_id: CancelTenant, marked: set[str]
+) -> str:
+    if run_id not in marked:
+        return "terminal"
+    if await store.settle_scoped_cancel_pause(run_id, tenant_id=tenant_id):
+        return RunStatus.CANCELLED.value
+    return CancelReason.CANCEL_REQUESTED.value
 
 
 async def cancel_one(store: StateStore, run_id: str, *, signal: LocalSignal) -> str:
@@ -173,7 +314,9 @@ class _Settlement:
         self.outcomes.append({"run_id": run_id, "outcome": await self._cancel(store, run_id)})
 
     async def settle_descendant(self, store: StateStore, run_id: str) -> None:
-        outcome = await self._cancel(store, run_id)
+        self.record_descendant(run_id, await self._cancel(store, run_id))
+
+    def record_descendant(self, run_id: str, outcome: str) -> None:
         self.count += 1
         if len(self.outcomes) < _managed_cancel._CANCEL_OUTCOME_LIMIT:
             self.outcomes.append({"run_id": run_id, "outcome": outcome})

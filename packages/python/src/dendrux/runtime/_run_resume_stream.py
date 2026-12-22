@@ -599,6 +599,7 @@ def resume_stream(
     stream_context = StreamContext()
 
     async def _generate() -> AsyncGenerator[RunEvent, None]:
+        interrupt = None
         store = state_store
         images = await _initial_stream_images(
             agent,
@@ -755,7 +756,7 @@ def resume_stream(
                             return
 
             # 9. Stream the loop (see run_stream for interrupt + closing notes)
-            interrupt = agent._task_manager.register_interrupt(run_id)
+            interrupt = agent._task_manager._resume_interrupt(run_id, store, run_record)
             progress._start()
             loop_stream = ctx.resolved_loop.run_stream(
                 **_run_resume_loop._resumed_loop_kwargs(
@@ -790,8 +791,7 @@ def resume_stream(
             )
 
         finally:
-            if _shared.get("claimed"):
-                agent._task_manager.release_interrupt(run_id)
+            agent._task_manager._release_stream_interrupt(run_id, interrupt)
 
     async def _cleanup() -> RunResult | None:
         """CAS-guarded cancellation + local lifecycle close.

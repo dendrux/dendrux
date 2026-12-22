@@ -158,6 +158,7 @@ _ENUMS = {
             "exclusive",
             "skill_mismatch",
             "store_capability",
+            "cancel_signal_deferred",
             "scoped_cancel_legacy",
         ]
     ),
@@ -1168,6 +1169,14 @@ STORE_CAPABILITY = Code(
     _BASE_FIELDS | frozenset([]),
     "A declared store capability has an incompatible method.",
     "Implement the frozen store contract.",
+)
+CANCEL_SIGNAL_DEFERRED = Code(
+    "cancel_signal_deferred",
+    logging.DEBUG,
+    "runtime",
+    _BASE_FIELDS,
+    "A matched cancellation request could not safely interrupt its batch task.",
+    "The owner observes the durable cancellation request at its next checkpoint.",
 )
 SCOPED_CANCEL_LEGACY = Code(
     "scoped_cancel_legacy",
@@ -2296,6 +2305,7 @@ REGISTRY = MappingProxyType(
             PAUSE_FORMAT_UNSUPPORTED,
             PAUSE_SUMMARY_TRUNCATED,
             STORE_CAPABILITY,
+            CANCEL_SIGNAL_DEFERRED,
             SCOPED_CANCEL_LEGACY,
             STORE_STATEMENT_LIMIT,
             SKILLS_SESSION_UNKNOWN,
