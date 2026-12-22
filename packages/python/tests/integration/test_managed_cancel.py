@@ -146,21 +146,38 @@ async def test_repeat_terminal_cancel_finishes_truncated_walk(store: Any) -> Non
     assert {r["run_id"] for r in again.meta["cascade"]} == {root, child, leaf}
 
 
-async def test_repeat_cancel_after_interrupted_mark(store: Any, monkeypatch: Any) -> None:
-    root, child, leaf = await chain(store)
-    original = store.mark_cancel_requested
+@pytest.mark.parametrize("scoped", [True, False], ids=["scoped", "legacy-forwarding"])
+async def test_repeat_cancel_after_interrupted_mark(
+    store: Any, monkeypatch: Any, scoped: bool
+) -> None:
+    class ForwardingStore:
+        capabilities = None
 
-    async def interrupted(ids: Any, **kwargs: Any) -> int:
-        await original(ids, **kwargs)
+        def __getattr__(self, method: str) -> Any:
+            return getattr(store, method)
+
+    if scoped:
+        root, child, leaf = await chain(store)
+        target, method = store, "mark_scoped_cancel_requested"
+    else:
+        root, child, leaf = generate_ulid(), generate_ulid(), generate_ulid()
+        for run_id, parent in ((root, None), (child, root), (leaf, child)):
+            await store.create_run(run_id, "legacy", parent_run_id=parent, tenant_id=TENANT)
+            await store.finalize_run(run_id, status="paused")
+        target, method = ForwardingStore(), "mark_cancel_requested"
+    original = getattr(target, method)
+
+    async def interrupted(ids: Any, *, tenant_id: str | None) -> None:
+        await original(ids, tenant_id=tenant_id)
         raise OSError("interrupted")
 
     with monkeypatch.context() as patch:
-        patch.setattr(store, "mark_cancel_requested", interrupted)
+        patch.setattr(target, method, interrupted)
         with pytest.raises(OSError):
-            await controller(store).cancel_run(root)
+            await controller(target).cancel_run(root, cascade=not scoped)
     assert (await store.get_run(root)).cancel_requested
     assert not (await store.get_run(child)).cancel_requested
-    await controller(store).cancel_run(root)
+    await controller(target).cancel_run(root, cascade=not scoped)
     assert [(await store.get_run(r)).status for r in (root, child, leaf)] == ["cancelled"] * 3
 
 
@@ -616,7 +633,7 @@ class OrderGate:
     designated opposing writer, directly or through a writer queued ahead of it on the
     same row (Postgres reports the queue head, not the lock holder); only then does it
     commit. ``cancel_first``: a canceller's
-    ``request_cancel`` is first and the owner's finalize must be blocked by it.
+    ``mark_scoped_cancel_requested`` is first and the owner's finalize must be blocked by it.
     ``finalize_first``: the owner's finalize is first and a canceller's write must be
     blocked by it. Each store has one pooled connection, so its backend PID identifies
     its writer. Waits elsewhere in the database never count. If the opposing writer is
@@ -636,7 +653,7 @@ class OrderGate:
         self.mode, self.holding, self.contended = mode, asyncio.Event(), False
 
     def first_writer(self, call: str | None) -> bool:
-        return (self.mode == "cancel_first" and call == "request_cancel") or (
+        return (self.mode == "cancel_first" and call == "mark_scoped_cancel_requested") or (
             self.mode == "finalize_first" and call == "finalize_with_event"
         )
 
@@ -733,9 +750,11 @@ async def test_pg_module_cancels_race_owner_finalization(
         for target in (owner_store, *cancel_stores):
             monkeypatch.setattr(target, "_write_tx", gated_commit(target._write_tx, gate))
         for other in cancel_stores:
-            for name in ("request_cancel", "mark_cancel_requested"):
-                wrapped = gated_write(getattr(other, name), gate, owner=False)
-                monkeypatch.setattr(other, name, wrapped)
+            monkeypatch.setattr(
+                other,
+                "mark_scoped_cancel_requested",
+                gated_write(other.mark_scoped_cancel_requested, gate, owner=False),
+            )
         racing_index = 0
         for offset in RACE_OFFSETS_MS:
             mode = None

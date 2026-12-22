@@ -2593,7 +2593,7 @@ class Agent:
             tenant_id=tenant_id,
             cascade=cascade,
             max_nodes=self._budget.max_subtree_nodes if self._budget else Budget.max_subtree_nodes,
-            signal=self._task_manager.cancel,
+            task_manager=self._task_manager,
         )
 
     async def request_pause(
