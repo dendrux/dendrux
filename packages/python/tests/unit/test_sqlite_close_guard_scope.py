@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from dendrux.db._pool_guard import (
     _finalize_before_close,
+    _StopOnceConnection,
     _track_sqlite_statements,
     guard_sqlite_closes,
 )
@@ -31,7 +32,10 @@ MEMORY_URLS = [
 async def _driver_is_wrapped(engine) -> bool:
     async with engine.connect() as connection:
         raw = await connection.get_raw_connection()
-        return "_execute" in vars(raw.driver_connection)
+        driver = raw.driver_connection
+        wrapped = "_execute" in vars(driver)
+        assert wrapped == isinstance(driver, _StopOnceConnection), "only one guard applied"
+        return wrapped
 
 
 def _listening(engine) -> list[str]:
