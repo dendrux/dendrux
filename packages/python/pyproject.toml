@@ -239,6 +239,13 @@ ignore_missing_imports = true
 module = "presidio_analyzer.*"
 ignore_missing_imports = true
 
+# rpds-py (pulled in through jsonschema) ships stubs in Python 3.12+ syntax,
+# which mypy refuses while targeting 3.11. Dendrux never imports it directly.
+[[tool.mypy.overrides]]
+module = "rpds"
+follow_imports = "skip"
+follow_imports_for_stubs = true
+
 [[tool.mypy.overrides]]
 module = "redis.*"
 ignore_missing_imports = true
